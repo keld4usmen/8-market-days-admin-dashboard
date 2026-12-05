@@ -1,0 +1,353 @@
+from pydantic import BaseModel
+import os
+from pathlib import Path
+
+import requests
+import cloudinary
+import cloudinary.uploader
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
+
+# Load environment variables
+env_path = Path(__file__).with_name(".env")
+load_dotenv(env_path)
+
+# Configure Cloudinary
+cloudinary.config(
+    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.getenv("CLOUDINARY_API_KEY"),
+    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    secure=True
+)
+
+app = FastAPI(
+    title="8 Market Days Admin API",
+    description="Backend API for marketplace administration",
+    version="1.1.0"
+)
+
+FRONTEND_ORIGINS = os.getenv(
+    "FRONTEND_ORIGINS",
+    "http://localhost:5173"
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        origin.strip()
+        for origin in FRONTEND_ORIGINS.split(",")
+        if origin.strip()
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "Authorization", "X-8MD-Admin-Key"],
+)
+
+@app.get("/")
+def home():
+    return {
+        "message": "8 Market Days Admin API is running",
+        "status": "online"
+    }
+
+
+@app.get("/api/health")
+def health_check():
+    return {
+        "status": "healthy",
+        "application": "8 Market Days Admin Dashboard"
+    }
+
+
+@app.get("/api/products")
+def get_products():
+    webhook_url = os.getenv("N8N_PRODUCTS_URL")
+    header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
+    header_value = os.getenv("N8N_ADMIN_HEADER_VALUE")
+
+    if not all([webhook_url, header_name, header_value]):
+        raise HTTPException(
+            status_code=500,
+            detail="n8n connection settings are missing. Check backend .env."
+        )
+
+    headers = {header_name: header_value}
+
+    try:
+        response = requests.get(
+            webhook_url,
+            headers=headers,
+            timeout=30
+        )
+        response.raise_for_status()
+        return response.json()
+
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="The n8n server took too long to respond."
+        )
+
+    except requests.exceptions.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"n8n returned an HTTP error: {exc.response.status_code}"
+        )
+
+    except requests.exceptions.RequestException:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to the n8n server."
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="n8n returned an invalid JSON response."
+        )
+
+
+@app.post("/api/upload-image")
+async def upload_product_image(
+    file: UploadFile = File(...)
+):
+    # Check Cloudinary configuration
+    cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
+    api_key = os.getenv("CLOUDINARY_API_KEY")
+    api_secret = os.getenv("CLOUDINARY_API_SECRET")
+
+    if not all([cloud_name, api_key, api_secret]):
+        raise HTTPException(
+            status_code=500,
+            detail="Cloudinary settings are missing from backend .env."
+        )
+
+    # Allow common product image formats
+    allowed_types = [
+        "image/jpeg",
+        "image/png",
+        "image/webp"
+    ]
+
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPG, PNG and WEBP images are allowed."
+        )
+
+    # Read image and enforce a 10 MB limit
+    image_data = await file.read()
+
+    if not image_data:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is empty."
+        )
+
+    max_size = 10 * 1024 * 1024
+
+    if len(image_data) > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail="Image must not exceed 10 MB."
+        )
+
+    try:
+        # Upload image to Cloudinary
+        result = cloudinary.uploader.upload(
+            image_data,
+            folder="8-market-days/products",
+            resource_type="image"
+        )
+
+        return {
+            "success": True,
+            "message": "Product image uploaded successfully.",
+            "image_url": result["secure_url"],
+            "public_id": result["public_id"],
+            "format": result.get("format"),
+            "size": result.get("bytes")
+        }
+    except Exception as exc:
+        print(
+            f"Cloudinary upload diagnostic: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Image upload failed. Check backend terminal for diagnostic."
+        )
+    # Request model for updating a product image
+class ProductImageUpdate(BaseModel):
+    row_number: int
+    image_url: str
+
+
+# Update product image URL through n8n
+@app.post("/api/products/update-image")
+def update_product_image(data: ProductImageUpdate):
+
+    webhook_url = os.getenv("N8N_UPDATE_IMAGE_URL")
+    header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
+    header_value = os.getenv("N8N_ADMIN_HEADER_VALUE")
+
+    if not all([webhook_url, header_name, header_value]):
+        raise HTTPException(
+            status_code=500,
+            detail="n8n image update settings are missing."
+        )
+
+    if data.row_number < 2:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid spreadsheet row number."
+        )
+
+    if not data.image_url.startswith("https://res.cloudinary.com/"):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid Cloudinary image URL."
+        )
+
+    headers = {
+        header_name: header_value
+    }
+
+    payload = {
+        "row_number": data.row_number,
+        "image_url": data.image_url
+    }
+
+    try:
+        response = requests.post(
+            webhook_url,
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        result = response.json()
+
+        if result.get("success") is not True:
+            raise HTTPException(
+                status_code=502,
+                detail="n8n did not confirm the image update."
+            )
+
+        return result
+
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="The n8n image update request timed out."
+        )
+
+    except requests.exceptions.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"n8n returned HTTP error: {exc.response.status_code}"
+        )
+
+    except requests.exceptions.RequestException:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to the n8n image update workflow."
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="n8n returned an invalid JSON response."
+         )
+class ProductStatusUpdate(BaseModel):
+    product_id: str
+    row_number: int
+    product_name: str = ""
+    decision: str
+    admin_identity: str = "Administrator"
+    admin_notes: str = ""
+
+@app.post("/api/products/update-status")
+def update_product_status(data: ProductStatusUpdate):
+    webhook_url = os.getenv("N8N_UPDATE_STATUS_URL")
+    header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
+    header_value = os.getenv("N8N_ADMIN_HEADER_VALUE")
+
+    if not webhook_url or not header_name or not header_value:
+        raise HTTPException(
+            status_code=500,
+            detail="Product status update configuration is incomplete."
+        )
+    product_id = data.product_id.strip()
+    decision = data.decision.strip().lower()
+
+    if not product_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Product ID is required."
+        )
+
+    if decision not in ["approved", "rejected"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Decision must be approved or rejected."
+        )
+
+    headers = {
+        header_name: header_value
+    }
+
+    payload = {
+    "product_id": product_id,
+    "row_number": data.row_number,
+    "product_name": data.product_name.strip(),
+    "decision": decision,
+    "admin_identity": data.admin_identity.strip() or "Administrator",
+    "admin_notes": data.admin_notes.strip()
+}
+    try:
+        response = requests.post(
+            webhook_url,
+            headers=headers,
+            json=payload,
+            timeout=30
+        )
+
+        response.raise_for_status()
+        result = response.json()
+
+        if result.get("success") is not True:
+            raise HTTPException(
+                status_code=502,
+                detail="The n8n workflow did not confirm the product update."
+            )
+
+        return result
+
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="The n8n product status update timed out."
+        )
+
+    except requests.exceptions.HTTPError:
+        raise HTTPException(
+            status_code=502,
+            detail="The n8n workflow returned an HTTP error."
+        )
+
+    except requests.exceptions.RequestException:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to the n8n product status workflow."
+        )
+
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail="The n8n workflow returned an invalid response."
+        )

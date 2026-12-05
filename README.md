@@ -1,0 +1,260 @@
+# 8 Market Days — Admin Dashboard
+
+A web-based administration dashboard for managing marketplace product submissions, reviewing products, approving or rejecting listings, updating product images, and maintaining an administrative audit trail.
+
+## Project Overview
+
+The 8 Market Days Admin Dashboard connects a React frontend to a FastAPI backend, with n8n automations handling marketplace operations through Google Sheets.
+
+### Core Features
+
+- Retrieve marketplace products from Google Sheets.
+- View and manage pending product reviews.
+- Approve or reject product submissions.
+- Record administrator decisions and notes.
+- Maintain an administrative audit log.
+- Upload and replace product images using Cloudinary.
+- Communicate with n8n through authenticated HTTP requests.
+
+## Technology Stack
+
+| Component | Technology |
+|---|---|
+| Frontend | React |
+| Frontend tooling | Vite |
+| Backend | Python / FastAPI |
+| Automation | n8n Cloud |
+| Database / operations store | Google Sheets |
+| Image hosting | Cloudinary |
+| HTTP requests | Requests |
+| Environment management | python-dotenv |
+
+## Architecture
+
+1. The React dashboard provides the administrative interface.
+2. The FastAPI backend handles dashboard API requests.
+3. The backend communicates with authenticated n8n webhooks.
+4. n8n reads and updates Google Sheets.
+5. Administrative decisions are recorded in the Admin Audit Log.
+6. Cloudinary stores uploaded product images.
+
+## Project Structure
+
+```text
+8-market-days-admin-dashboard/
+├── backend/
+│   ├── main.py
+│   ├── requirements.txt
+│   └── .env.example
+├── public/
+├── src/
+│   ├── App.jsx
+│   ├── App.css
+│   ├── main.jsx
+│   └── index.css
+├── .env.example
+├── .gitignore
+├── index.html
+├── package.json
+├── package-lock.json
+├── README.md
+└── vite.config.js
+```
+
+## Prerequisites
+
+- Windows, macOS, or Linux
+- Python 3.11 or later
+- Node.js and npm
+- Access to the configured n8n workflows
+- A Google Sheets account with the required spreadsheet access
+- A Cloudinary account for image uploads
+
+## Local Installation
+
+### 1. Clone the repository
+
+```bash
+git clone YOUR_GITHUB_REPOSITORY_URL
+cd 8-market-days-admin-dashboard
+```
+
+### 2. Install frontend dependencies
+
+```bash
+npm install
+```
+
+### 3. Install backend dependencies
+
+```bash
+cd backend
+python -m venv venv
+```
+
+Activate the virtual environment:
+
+Windows PowerShell:
+
+```powershell
+.\venv\Scripts\Activate.ps1
+```
+
+Install dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+### 4. Configure environment variables
+
+Create a `.env` file inside the backend folder using `backend/.env.example` as a reference.
+
+Create a `.env` file in the project root using `.env.example` as a reference.
+
+Never commit real credentials, API keys, or secrets to GitHub.
+
+### 5. Start the backend
+
+From the backend folder:
+
+```bash
+python -m uvicorn main:app --reload
+```
+
+Backend address:
+
+`http://127.0.0.1:8000`
+
+API documentation:
+
+`http://127.0.0.1:8000/docs`
+
+Health endpoint:
+
+`http://127.0.0.1:8000/api/health`
+
+### 6. Start the frontend
+
+Open another terminal in the project root:
+
+```bash
+npm run dev
+```
+
+Frontend address:
+
+`http://localhost:5173`
+
+On Windows PowerShell, if script execution policy blocks `npm`, use:
+
+```powershell
+npm.cmd run dev
+```
+
+## Environment Variables
+
+### Backend
+
+The backend environment file must contain the required integration settings:
+
+- `N8N_PRODUCTS_URL`
+- `N8N_ADMIN_HEADER_NAME`
+- `N8N_ADMIN_HEADER_VALUE`
+- `N8N_UPDATE_IMAGE_URL`
+- `FRONTEND_ORIGINS`
+- Cloudinary configuration variables required by the image-upload endpoints.
+
+Use placeholder values in `.env.example`. Never publish actual secrets.
+
+### Frontend
+
+The root `.env` file contains:
+
+```env
+VITE_API_URL=http://127.0.0.1:8000
+```
+
+For production, replace this with the HTTPS URL of the deployed backend.
+
+## API Endpoints
+
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/` | API status |
+| GET | `/api/health` | Health check |
+| GET | `/api/products` | Retrieve marketplace products |
+| POST | `/api/products/update-status` | Approve or reject a product |
+| POST | `/api/upload-image` | Upload a product image |
+| POST | `/api/products/update-image` | Update a product image reference |
+
+Confirm the current endpoint implementation in `backend/main.py` before relying on this table.
+
+## n8n Integrations
+
+### Product Retrieval
+
+The Admin - Get Products workflow retrieves marketplace product records from Google Sheets.
+
+### Product Status Updates
+
+The 8MD - Admin - Update Product Status workflow:
+
+1. Receives an administrator decision.
+2. Processes product identification and row information.
+3. Updates the product status.
+4. Appends an audit record.
+5. Returns a response to the backend.
+
+### Product Image Updates
+
+The product image workflow updates the relevant Google Sheets image URL after the backend uploads an image to Cloudinary.
+
+## Google Sheets
+
+The marketplace operations spreadsheet contains:
+
+- `Products`
+- `Admin Audit Log`
+
+The audit log records the decision, product identifier, product name, administrator identity, notes, and timestamp.
+
+## Security Considerations
+
+- Keep all private credentials in environment files.
+- Never expose the n8n admin key or Cloudinary API secret in frontend code.
+- Keep `.env` and backup environment files excluded from Git.
+- Restrict production CORS to trusted frontend origins.
+- Implement and test real administrator authentication before public deployment.
+- Use HTTPS for production services.
+- Validate uploaded file types and file sizes.
+- Do not treat CORS as an authentication mechanism.
+
+## Testing Checklist
+
+- [ ] Backend starts successfully.
+- [ ] Health endpoint returns a healthy response.
+- [ ] Frontend loads successfully.
+- [ ] Products are retrieved from Google Sheets.
+- [ ] Product approval works.
+- [ ] Product rejection works.
+- [ ] Product row targeting is correct.
+- [ ] One audit entry is created per decision.
+- [ ] Image upload succeeds.
+- [ ] Image URL is updated in Google Sheets.
+- [ ] Invalid uploads are rejected.
+- [ ] Private credentials are excluded from Git.
+
+## Deployment Status
+
+The local product retrieval, approval/rejection, audit logging, and image replacement workflows have been tested successfully.
+
+Production deployment remains subject to completion of authentication, security testing, environment configuration, and deployment validation.
+
+## Contribution
+
+Contributions should preserve existing API contracts, n8n workflow mappings, Google Sheets column mappings, and audit-log integrity.
+
+## License
+
+Specify the project's license before public distribution.
