@@ -7,9 +7,10 @@ import cloudinary
 import cloudinary.uploader
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, UploadFile, File
+from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
-
+from auth import router as auth_router
+from auth import get_current_admin, require_csrf
 # Load environment variables
 env_path = Path(__file__).with_name(".env")
 load_dotenv(env_path)
@@ -28,6 +29,8 @@ app = FastAPI(
     version="1.1.0"
 )
 
+app.include_router(auth_router)
+
 FRONTEND_ORIGINS = os.getenv(
     "FRONTEND_ORIGINS",
     "http://localhost:5173"
@@ -42,7 +45,12 @@ app.add_middleware(
     ],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
-    allow_headers=["Content-Type", "Authorization", "X-8MD-Admin-Key"],
+    allow_headers=[
+    "Content-Type",
+    "Authorization",
+    "X-8MD-Admin-Key",
+    "X-CSRF-Token"
+],
 )
 
 @app.get("/")
@@ -62,7 +70,9 @@ def health_check():
 
 
 @app.get("/api/products")
-def get_products():
+def get_products(
+    admin=Depends(get_current_admin),
+):
     webhook_url = os.getenv("N8N_PRODUCTS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
     header_value = os.getenv("N8N_ADMIN_HEADER_VALUE")
@@ -111,7 +121,8 @@ def get_products():
 
 @app.post("/api/upload-image")
 async def upload_product_image(
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+    admin=Depends(require_csrf),
 ):
     # Check Cloudinary configuration
     cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
@@ -187,7 +198,10 @@ class ProductImageUpdate(BaseModel):
 
 # Update product image URL through n8n
 @app.post("/api/products/update-image")
-def update_product_image(data: ProductImageUpdate):
+def update_product_image(
+    data: ProductImageUpdate,
+    admin=Depends(require_csrf),
+):
 
     webhook_url = os.getenv("N8N_UPDATE_IMAGE_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
@@ -272,7 +286,10 @@ class ProductStatusUpdate(BaseModel):
     admin_notes: str = ""
 
 @app.post("/api/products/update-status")
-def update_product_status(data: ProductStatusUpdate):
+def update_product_status(
+    data: ProductStatusUpdate,
+    admin=Depends(require_csrf),
+):
     webhook_url = os.getenv("N8N_UPDATE_STATUS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
     header_value = os.getenv("N8N_ADMIN_HEADER_VALUE")
@@ -306,7 +323,7 @@ def update_product_status(data: ProductStatusUpdate):
     "row_number": data.row_number,
     "product_name": data.product_name.strip(),
     "decision": decision,
-    "admin_identity": data.admin_identity.strip() or "Administrator",
+    "admin_identity": admin.full_name,
     "admin_notes": data.admin_notes.strip()
 }
     try:
