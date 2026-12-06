@@ -1,6 +1,7 @@
 
 import os
 import secrets
+import math
 from datetime import datetime, timedelta, timezone
 
 from fastapi import (
@@ -12,11 +13,11 @@ from fastapi import (
     Response,
 )
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from database import get_db
-from models import AdminUser, AdminSession
+from models import AdminSession, AdminUser, LoginAttempt
 from security import (
     generate_secure_token,
     hash_password,
@@ -28,6 +29,8 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 SESSION_COOKIE = "admin_session"
 SESSION_DURATION_HOURS = 8
+LOGIN_ATTEMPT_LIMIT = 5
+LOGIN_ATTEMPT_WINDOW = timedelta(minutes=15)
 
 
 class LoginRequest(BaseModel):
@@ -39,6 +42,107 @@ class ChangePasswordRequest(BaseModel):
 
 def utc_now():
     return datetime.now(timezone.utc)
+
+
+def normalize_username(username: str) -> str:
+    return username.strip().lower()
+
+
+def get_client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host[:45]
+    return "unknown"
+
+
+def normalize_db_datetime(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def get_retry_after(
+    db: Session,
+    username: str,
+    ip_address: str,
+    now: datetime,
+) -> int | None:
+    cutoff = now - LOGIN_ATTEMPT_WINDOW
+
+    db.execute(
+        delete(LoginAttempt).where(
+            LoginAttempt.attempted_at < cutoff
+        )
+    )
+
+    username_count = db.scalar(
+        select(func.count(LoginAttempt.id)).where(
+            LoginAttempt.username == username,
+            LoginAttempt.attempted_at >= cutoff,
+        )
+    ) or 0
+
+    ip_count = db.scalar(
+        select(func.count(LoginAttempt.id)).where(
+            LoginAttempt.ip_address == ip_address,
+            LoginAttempt.attempted_at >= cutoff,
+        )
+    ) or 0
+
+    if username_count < LOGIN_ATTEMPT_LIMIT and ip_count < LOGIN_ATTEMPT_LIMIT:
+        db.commit()
+        return None
+
+    if username_count >= LOGIN_ATTEMPT_LIMIT:
+        oldest_attempt = db.scalar(
+            select(func.min(LoginAttempt.attempted_at)).where(
+                LoginAttempt.username == username,
+                LoginAttempt.attempted_at >= cutoff,
+            )
+        )
+    else:
+        oldest_attempt = db.scalar(
+            select(func.min(LoginAttempt.attempted_at)).where(
+                LoginAttempt.ip_address == ip_address,
+                LoginAttempt.attempted_at >= cutoff,
+            )
+        )
+
+    db.commit()
+
+    if oldest_attempt is None:
+        return None
+
+    oldest_attempt = normalize_db_datetime(oldest_attempt)
+    expires_at = oldest_attempt + LOGIN_ATTEMPT_WINDOW
+    return max(1, math.ceil((expires_at - now).total_seconds()))
+
+
+def record_failed_login(
+    db: Session,
+    username: str,
+    ip_address: str,
+    now: datetime,
+) -> int | None:
+    db.add(
+        LoginAttempt(
+            username=username,
+            ip_address=ip_address,
+            attempted_at=now,
+        )
+    )
+    db.commit()
+    return get_retry_after(db, username, ip_address, now)
+
+
+def clear_failed_logins(
+    db: Session,
+    username: str,
+) -> None:
+    db.execute(
+        delete(LoginAttempt).where(
+            LoginAttempt.username == username
+        )
+    )
 
 
 def get_current_admin(
@@ -154,9 +258,25 @@ def require_password_changed_csrf(
 def login(
     data: LoginRequest,
     response: Response,
+    request: Request,
     db: Session = Depends(get_db),
 ):
-    username = data.username.strip().lower()
+    username = normalize_username(data.username)
+    ip_address = get_client_ip(request)
+    now = utc_now()
+
+    retry_after = get_retry_after(
+        db,
+        username,
+        ip_address,
+        now,
+    )
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
     admin = db.scalar(
         select(AdminUser).where(
@@ -164,15 +284,31 @@ def login(
         )
     )
 
-    if (
-        not admin
-        or not admin.is_active
-        or not verify_password(data.password, admin.password_hash)
-    ):
+    password_valid = (
+        admin is not None
+        and admin.is_active
+        and verify_password(data.password, admin.password_hash)
+    )
+
+    if not password_valid:
+        retry_after = record_failed_login(
+            db,
+            username,
+            ip_address,
+            now,
+        )
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many login attempts. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
         raise HTTPException(
             status_code=401,
             detail="Invalid username or password.",
         )
+
+    clear_failed_logins(db, username)
 
     session_token = generate_secure_token()
     csrf_token = generate_secure_token()

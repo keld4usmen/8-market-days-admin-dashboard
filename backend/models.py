@@ -105,3 +105,26 @@ class AdminSession(Base):
     admin: Mapped["AdminUser"] = relationship(
         back_populates="sessions"
     )
+
+
+class LoginAttempt(Base):
+    __tablename__ = "login_attempts"
+
+    id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, index=True
+    )
+
+    username: Mapped[str] = mapped_column(
+        String(80), nullable=False, index=True
+    )
+
+    ip_address: Mapped[str] = mapped_column(
+        String(45), nullable=False, index=True
+    )
+
+    attempted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        nullable=False,
+        index=True,
+    )

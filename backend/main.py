@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from auth import router as auth_router
+from database import Base, engine
+import models
 from auth import (
     require_password_changed,
     require_password_changed_csrf,
@@ -31,6 +33,12 @@ app = FastAPI(
     description="Backend API for marketplace administration",
     version="1.1.0"
 )
+
+
+@app.on_event("startup")
+def initialize_security_database():
+    Base.metadata.create_all(bind=engine)
+
 
 app.include_router(auth_router)
 

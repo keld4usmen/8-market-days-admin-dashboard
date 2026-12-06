@@ -6,7 +6,7 @@ import models
 def initialize_database():
     Base.metadata.create_all(bind=engine)
     print("Admin security database initialized successfully.")
-    print("Admin users and sessions tables are ready.")
+    print("Admin users, sessions, and login-attempt tables are ready.")
 
 
 if __name__ == "__main__":
