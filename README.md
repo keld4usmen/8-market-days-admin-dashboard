@@ -191,6 +191,28 @@ VITE_API_URL=https://api.example.com
 
 The production build will fail if `VITE_API_URL` is missing or does not use HTTPS. Do not commit `.env` or real backend URLs containing credentials.
 
+### Backend origin validation
+
+Set the backend frontend-origin allowlist separately from the frontend API URL:
+
+```env
+ENVIRONMENT=production
+FRONTEND_ORIGINS=https://admin.example.com
+ALLOW_MISSING_ORIGIN_HEADERS=false
+```
+
+Use one or more exact HTTPS origins in `FRONTEND_ORIGINS`. Separate multiple origins with commas.
+
+For local development:
+
+```env
+ENVIRONMENT=development
+FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+ALLOW_MISSING_ORIGIN_HEADERS=false
+```
+
+Missing Origin and Referer headers are rejected unless `ENVIRONMENT=development` and `ALLOW_MISSING_ORIGIN_HEADERS=true`. This exception is never permitted in production.
+
 ## API Endpoints
 
 | Method | Endpoint | Purpose |

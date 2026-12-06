@@ -16,6 +16,10 @@ from auth import (
     require_password_changed,
     require_password_changed_csrf,
 )
+from security import (
+    get_trusted_frontend_origins,
+    require_trusted_origin,
+)
 # Load environment variables
 env_path = Path(__file__).with_name(".env")
 load_dotenv(env_path)
@@ -42,18 +46,14 @@ def initialize_security_database():
 
 app.include_router(auth_router)
 
-FRONTEND_ORIGINS = os.getenv(
-    "FRONTEND_ORIGINS",
-    "http://localhost:5173"
-)
+try:
+    FRONTEND_ORIGINS = get_trusted_frontend_origins()
+except ValueError as exc:
+    raise RuntimeError(str(exc)) from exc
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        origin.strip()
-        for origin in FRONTEND_ORIGINS.split(",")
-        if origin.strip()
-    ],
+    allow_origins=FRONTEND_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=[
@@ -138,6 +138,7 @@ def get_products(
 async def upload_product_image(
     file: UploadFile = File(...),
     admin=Depends(require_password_changed_csrf),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     # Check Cloudinary configuration
     cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
@@ -216,6 +217,7 @@ class ProductImageUpdate(BaseModel):
 def update_product_image(
     data: ProductImageUpdate,
     admin=Depends(require_password_changed_csrf),
+    trusted_origin=Depends(require_trusted_origin),
 ):
 
     webhook_url = os.getenv("N8N_UPDATE_IMAGE_URL")
@@ -304,6 +306,7 @@ class ProductStatusUpdate(BaseModel):
 def update_product_status(
     data: ProductStatusUpdate,
     admin=Depends(require_password_changed_csrf),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     webhook_url = os.getenv("N8N_UPDATE_STATUS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")

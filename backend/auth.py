@@ -22,6 +22,7 @@ from security import (
     generate_secure_token,
     hash_password,
     hash_token,
+    require_trusted_origin,
     verify_password,
 )
 
@@ -260,6 +261,7 @@ def login(
     response: Response,
     request: Request,
     db: Session = Depends(get_db),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     username = normalize_username(data.username)
     ip_address = get_client_ip(request)
@@ -375,6 +377,7 @@ def change_password(
     request: Request,
     admin: AdminUser = Depends(require_csrf),
     db: Session = Depends(get_db),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     if not verify_password(
         data.current_password,
@@ -434,6 +437,7 @@ def refresh_csrf_token(
     request: Request,
     admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     session_record = request.state.admin_session
 
@@ -451,6 +455,7 @@ def logout(
     response: Response,
     admin: AdminUser = Depends(require_csrf),
     db: Session = Depends(get_db),
+    trusted_origin=Depends(require_trusted_origin),
 ):
     session_record = request.state.admin_session
     session_record.revoked_at = utc_now()
