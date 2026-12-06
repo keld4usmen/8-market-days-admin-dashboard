@@ -1,8 +1,8 @@
 
 import { useEffect, useRef, useState } from 'react'
+import { API_URL } from './api'
 import './App.css'
 
-const API_URL = 'http://localhost:8000'
 function App() {
   const [activePage, setActivePage] = useState('Overview')
   const [apiStatus, setApiStatus] = useState('Checking...')

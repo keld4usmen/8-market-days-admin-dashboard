@@ -175,13 +175,21 @@ Use placeholder values in `.env.example`. Never publish actual secrets.
 
 ### Frontend
 
-The root `.env` file contains:
+For local development, create a root `.env` file or copy `.env.example`:
 
 ```env
-VITE_API_URL=http://127.0.0.1:8000
+VITE_API_URL=http://localhost:8000
 ```
 
-For production, replace this with the HTTPS URL of the deployed backend.
+The local URL is an HTTP development fallback only. Do not use it for production.
+
+For production builds, set `VITE_API_URL` explicitly to the public HTTPS URL of the deployed FastAPI backend:
+
+```env
+VITE_API_URL=https://api.example.com
+```
+
+The production build will fail if `VITE_API_URL` is missing or does not use HTTPS. Do not commit `.env` or real backend URLs containing credentials.
 
 ## API Endpoints
 
