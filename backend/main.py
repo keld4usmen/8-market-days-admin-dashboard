@@ -10,7 +10,10 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from auth import router as auth_router
-from auth import get_current_admin, require_csrf
+from auth import (
+    require_password_changed,
+    require_password_changed_csrf,
+)
 # Load environment variables
 env_path = Path(__file__).with_name(".env")
 load_dotenv(env_path)
@@ -71,7 +74,7 @@ def health_check():
 
 @app.get("/api/products")
 def get_products(
-    admin=Depends(get_current_admin),
+    admin=Depends(require_password_changed),
 ):
     webhook_url = os.getenv("N8N_PRODUCTS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")
@@ -106,7 +109,11 @@ def get_products(
             detail=f"n8n returned an HTTP error: {exc.response.status_code}"
         )
 
-    except requests.exceptions.RequestException:
+    except requests.exceptions.RequestException as exc:
+        print(
+            f"n8n connection diagnostic: "
+            f"{type(exc).__name__}: {exc}"
+        )
         raise HTTPException(
             status_code=502,
             detail="Could not connect to the n8n server."
@@ -122,7 +129,7 @@ def get_products(
 @app.post("/api/upload-image")
 async def upload_product_image(
     file: UploadFile = File(...),
-    admin=Depends(require_csrf),
+    admin=Depends(require_password_changed_csrf),
 ):
     # Check Cloudinary configuration
     cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
@@ -200,7 +207,7 @@ class ProductImageUpdate(BaseModel):
 @app.post("/api/products/update-image")
 def update_product_image(
     data: ProductImageUpdate,
-    admin=Depends(require_csrf),
+    admin=Depends(require_password_changed_csrf),
 ):
 
     webhook_url = os.getenv("N8N_UPDATE_IMAGE_URL")
@@ -288,7 +295,7 @@ class ProductStatusUpdate(BaseModel):
 @app.post("/api/products/update-status")
 def update_product_status(
     data: ProductStatusUpdate,
-    admin=Depends(require_csrf),
+    admin=Depends(require_password_changed_csrf),
 ):
     webhook_url = os.getenv("N8N_UPDATE_STATUS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")

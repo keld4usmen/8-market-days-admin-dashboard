@@ -24,6 +24,7 @@ const [loginUsername, setLoginUsername] = useState('')
 const [loginPassword, setLoginPassword] = useState('')
 const [loginError, setLoginError] = useState('')
 const [loginLoading, setLoginLoading] = useState(false)
+const [showLoginPassword, setShowLoginPassword] = useState(false)
 
 // Password change state
 const [currentPassword, setCurrentPassword] = useState('')
@@ -31,6 +32,9 @@ const [newPassword, setNewPassword] = useState('')
 const [confirmNewPassword, setConfirmNewPassword] = useState('')
 const [passwordMessage, setPasswordMessage] = useState('')
 const [passwordError, setPasswordError] = useState('')
+const [showCurrentPassword, setShowCurrentPassword] = useState(false)
+const [showNewPassword, setShowNewPassword] = useState(false)
+const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false)
 
   const tableContainerRef = useRef(null)
 
@@ -302,7 +306,7 @@ const handleLogout = async () => {
       const formData = new FormData()
       formData.append('file', file)
 
-      const response = await fetch(`${API_URL}/api/upload-image`, {
+      const uploadResponse = await fetch(`${API_URL}/api/upload-image`, {
   method: 'POST',
   credentials: 'include',
   headers: {
@@ -331,7 +335,8 @@ const handleLogout = async () => {
     'X-CSRF-Token': csrfToken,
   },
   body: JSON.stringify({
-    // Keep your existing image-update data here.
+    row_number: Number(product.row_number),
+        image_url: uploadResult.image_url,
   }),
 })
 
@@ -563,7 +568,7 @@ const handleLogout = async () => {
 
             <label>Password</label>
             <input
-              type="password"
+              type={showLoginPassword ? 'text' : 'password'}
               value={loginPassword}
               onChange={(e) => setLoginPassword(e.target.value)}
               placeholder="Enter your password"
@@ -576,6 +581,65 @@ const handleLogout = async () => {
 
             <button type="submit" disabled={loginLoading}>
               {loginLoading ? 'Signing in...' : 'Sign In'}
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
+  // Mandatory password change screen
+  if (currentAdmin?.must_change_password) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <h1>8 Market Days</h1>
+          <h2>Change Your Password</h2>
+          <p>
+            You must change your temporary password before accessing
+            the administrator dashboard.
+          </p>
+
+          <form onSubmit={handleChangePassword}>
+            <label>Current Password</label>
+            <input
+              type={showCurrentPassword ? 'text' : 'password'}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Enter current password"
+              required
+            />
+
+            <label>New Password</label>
+            <input
+              type={showNewPassword ? 'text' : 'password'}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Minimum 12 characters"
+              required
+              minLength={12}
+            />
+
+            <label>Confirm New Password</label>
+            <input
+              type={showConfirmNewPassword ? 'text' : 'password'}
+              value={confirmNewPassword}
+              onChange={(e) => setConfirmNewPassword(e.target.value)}
+              placeholder="Confirm new password"
+              required
+              minLength={12}
+            />
+
+            {passwordError && (
+              <p className="auth-error">{passwordError}</p>
+            )}
+
+            {passwordMessage && (
+              <p className="success-message">{passwordMessage}</p>
+            )}
+
+            <button type="submit">
+              Change Password
             </button>
           </form>
         </div>

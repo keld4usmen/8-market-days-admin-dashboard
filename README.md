@@ -16,6 +16,12 @@ The 8 Market Days Admin Dashboard connects a React frontend to a FastAPI backend
 - Upload and replace product images using Cloudinary.
 - Communicate with n8n through authenticated HTTP requests.
 
+## WhatsApp Platform Preview
+
+A standalone multi-business WhatsApp platform frontend prototype lives in [`whatsapp-platform/`](./whatsapp-platform/). It is separate from the marketplace administration dashboard; 8 Market Days is shown as its first sample workspace.
+
+Run the preview from the repository root with `npm run whatsapp:dev` and build it with `npm run whatsapp:build`. The preview uses sample data only and does not connect to Meta or send WhatsApp messages. See [`whatsapp-platform/README.md`](./whatsapp-platform/README.md) for scope and production architecture notes.
+
 ## Technology Stack
 
 | Component | Technology |

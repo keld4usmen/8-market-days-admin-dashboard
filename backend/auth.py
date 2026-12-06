@@ -126,6 +126,30 @@ def require_csrf(
     return admin
 
 
+def require_password_changed(
+    admin: AdminUser = Depends(get_current_admin),
+):
+    if admin.must_change_password:
+        raise HTTPException(
+            status_code=403,
+            detail="Password change required before accessing this resource.",
+        )
+
+    return admin
+
+
+def require_password_changed_csrf(
+    admin: AdminUser = Depends(require_csrf),
+):
+    if admin.must_change_password:
+        raise HTTPException(
+            status_code=403,
+            detail="Password change required before accessing this resource.",
+        )
+
+    return admin
+
+
 @router.post("/login")
 def login(
     data: LoginRequest,
