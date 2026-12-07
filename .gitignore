@@ -44,3 +44,10 @@ Thumbs.db
 *.tmp
 *.bak
 .env.backup
+# Local administrator security database
+backend/admin_security.db
+backend/*.db
+
+# Local backup files
+src/App.backup.jsxgit check-ignore backend/admin_security.db src/App.backup.jsx
+src/App.backup.jsx

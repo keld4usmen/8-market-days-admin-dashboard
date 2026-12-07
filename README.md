@@ -16,6 +16,12 @@ The 8 Market Days Admin Dashboard connects a React frontend to a FastAPI backend
 - Upload and replace product images using Cloudinary.
 - Communicate with n8n through authenticated HTTP requests.
 
+## WhatsApp Platform Preview
+
+A standalone multi-business WhatsApp platform frontend prototype lives in [`whatsapp-platform/`](./whatsapp-platform/). It is separate from the marketplace administration dashboard; 8 Market Days is shown as its first sample workspace.
+
+Run the preview from the repository root with `npm run whatsapp:dev` and build it with `npm run whatsapp:build`. The preview uses sample data only and does not connect to Meta or send WhatsApp messages. See [`whatsapp-platform/README.md`](./whatsapp-platform/README.md) for scope and production architecture notes.
+
 ## Technology Stack
 
 | Component | Technology |
@@ -169,13 +175,43 @@ Use placeholder values in `.env.example`. Never publish actual secrets.
 
 ### Frontend
 
-The root `.env` file contains:
+For local development, create a root `.env` file or copy `.env.example`:
 
 ```env
-VITE_API_URL=http://127.0.0.1:8000
+VITE_API_URL=http://localhost:8000
 ```
 
-For production, replace this with the HTTPS URL of the deployed backend.
+The local URL is an HTTP development fallback only. Do not use it for production.
+
+For production builds, set `VITE_API_URL` explicitly to the public HTTPS URL of the deployed FastAPI backend:
+
+```env
+VITE_API_URL=https://api.example.com
+```
+
+The production build will fail if `VITE_API_URL` is missing or does not use HTTPS. Do not commit `.env` or real backend URLs containing credentials.
+
+### Backend origin validation
+
+Set the backend frontend-origin allowlist separately from the frontend API URL:
+
+```env
+ENVIRONMENT=production
+FRONTEND_ORIGINS=https://admin.example.com
+ALLOW_MISSING_ORIGIN_HEADERS=false
+```
+
+Use one or more exact HTTPS origins in `FRONTEND_ORIGINS`. Separate multiple origins with commas.
+
+For local development:
+
+```env
+ENVIRONMENT=development
+FRONTEND_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+ALLOW_MISSING_ORIGIN_HEADERS=false
+```
+
+Missing Origin and Referer headers are rejected unless `ENVIRONMENT=development` and `ALLOW_MISSING_ORIGIN_HEADERS=true`. This exception is never permitted in production.
 
 ## API Endpoints
 

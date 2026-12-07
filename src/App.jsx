@@ -1,8 +1,8 @@
 
 import { useEffect, useRef, useState } from 'react'
+import { API_URL } from './api'
 import './App.css'
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000'
 function App() {
   const [activePage, setActivePage] = useState('Overview')
   const [apiStatus, setApiStatus] = useState('Checking...')
@@ -14,6 +14,27 @@ function App() {
   const [processingProduct, setProcessingProduct] = useState(null)
   const [adminNotes, setAdminNotes] = useState('')
   const [decisionMessage, setDecisionMessage] = useState('')
+// Authentication state
+const [currentAdmin, setCurrentAdmin] = useState(null)
+const [csrfToken, setCsrfToken] = useState('')
+const [authChecking, setAuthChecking] = useState(true)
+
+// Login form state
+const [loginUsername, setLoginUsername] = useState('')
+const [loginPassword, setLoginPassword] = useState('')
+const [loginError, setLoginError] = useState('')
+const [loginLoading, setLoginLoading] = useState(false)
+const [showLoginPassword, setShowLoginPassword] = useState(false)
+
+// Password change state
+const [currentPassword, setCurrentPassword] = useState('')
+const [newPassword, setNewPassword] = useState('')
+const [confirmNewPassword, setConfirmNewPassword] = useState('')
+const [passwordMessage, setPasswordMessage] = useState('')
+const [passwordError, setPasswordError] = useState('')
+const [showCurrentPassword, setShowCurrentPassword] = useState(false)
+const [showNewPassword, setShowNewPassword] = useState(false)
+const [showConfirmNewPassword, setShowConfirmNewPassword] = useState(false)
 
   const tableContainerRef = useRef(null)
 
@@ -30,38 +51,230 @@ function App() {
       behavior: 'smooth',
     })
   }
-  const loadProducts = async () => {
-    const response = await fetch(`${API_URL}/api/products`)
+  const getCsrfToken = async () => {
+  const response = await fetch(`${API_URL}/api/auth/csrf`, {
+    method: 'GET',
+    credentials: 'include',
+  })
 
-    if (!response.ok) {
-      throw new Error('Could not retrieve products')
-    }
+  if (!response.ok) {
+    throw new Error('Could not verify your security session')
+  }
+
+  const data = await response.json()
+  setCsrfToken(data.csrf_token)
+
+  return data.csrf_token
+}
+
+const loadProducts = async () => {
+  const response = await fetch(`${API_URL}/api/products`, {
+    method: 'GET',
+    credentials: 'include',
+  })
+
+  if (response.status === 401) {
+    setCurrentAdmin(null)
+    throw new Error('Your session has expired. Please log in again.')
+  }
+
+  if (!response.ok) {
+    throw new Error('Could not retrieve products')
+  }
+
+  const data = await response.json()
+
+  if (!Array.isArray(data)) {
+    throw new Error('Unexpected product data format')
+  }
+
+  setProducts(data)
+  setError('')
+}
+
+const handleLogin = async (event) => {
+  event.preventDefault()
+
+  setLoginError('')
+  setLoginLoading(true)
+
+  try {
+    const response = await fetch(`${API_URL}/api/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        username: loginUsername,
+        password: loginPassword,
+      }),
+    })
 
     const data = await response.json()
 
-    if (!Array.isArray(data)) {
-      throw new Error('Unexpected product data format')
+    if (!response.ok) {
+      throw new Error(data.detail || 'Login failed. Please try again.')
     }
 
-    setProducts(data)
-    setError('')
+    setCurrentAdmin(data.admin)
+    setCsrfToken(data.csrf_token)
+    setLoginPassword('')
+
+    if (!data.admin.must_change_password) {
+      await loadProducts()
+    }
+  } catch (err) {
+    setLoginError(err.message)
+  } finally {
+    setLoginLoading(false)
+  }
+}
+const handleChangePassword = async (event) => {
+  event.preventDefault()
+
+  setPasswordMessage('')
+  setPasswordError('')
+
+  if (newPassword !== confirmNewPassword) {
+    setPasswordError('Your new passwords do not match.')
+    return
   }
 
-  useEffect(() => {
+  if (newPassword.length < 12) {
+    setPasswordError('Your new password must contain at least 12 characters.')
+    return
+  }
+
+  try {
+    const response = await fetch(`${API_URL}/api/auth/change-password`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': csrfToken,
+      },
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
+    })
+
+    const data = await response.json()
+
+    if (!response.ok) {
+      throw new Error(data.detail || 'Password change failed.')
+    }
+
+    setCurrentAdmin((previous) => ({
+      ...previous,
+      must_change_password: false,
+    }))
+
+    setCurrentPassword('')
+    setNewPassword('')
+    setConfirmNewPassword('')
+    setPasswordMessage('Your password has been changed successfully.')
+
+    await loadProducts()
+  } catch (err) {
+    setPasswordError(err.message)
+  }
+}
+const handleLogout = async () => {
+  try {
+    const response = await fetch(`${API_URL}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'X-CSRF-Token': csrfToken,
+      },
+    })
+
+    if (!response.ok) {
+      throw new Error('Logout failed. Please try again.')
+    }
+
+    setCurrentAdmin(null)
+    setCsrfToken('')
+    setProducts([])
+    setLoginUsername('')
+    setLoginPassword('')
+    setLoginError('')
+    setError('')
+    setActivePage('Overview')
+  } catch (err) {
+    setError(err.message)
+  }
+}
+ useEffect(() => {
+  let isActive = true
+
+  const initializeApp = async () => {
+    // Check backend connection
     fetch(`${API_URL}/api/health`)
       .then((response) => {
-        if (!response.ok) throw new Error('Backend unavailable')
+        if (!response.ok) {
+          throw new Error('Backend unavailable')
+        }
         return response.json()
       })
       .then((data) => {
-        setApiStatus(data.status === 'healthy' ? 'CONNECTED' : 'OFFLINE')
+        if (isActive) {
+          setApiStatus(
+            data.status === 'healthy' ? 'CONNECTED' : 'OFFLINE'
+          )
+        }
       })
-      .catch(() => setApiStatus('OFFLINE'))
+      .catch(() => {
+        if (isActive) setApiStatus('OFFLINE')
+      })
 
-    loadProducts()
-      .catch((err) => setError(err.message))
-      .finally(() => setLoading(false))
-  }, [])
+    try {
+      // Check whether an administrator is logged in
+      const response = await fetch(`${API_URL}/api/auth/me`, {
+        method: 'GET',
+        credentials: 'include',
+      })
+
+      if (!response.ok) {
+        if (response.status !== 401) {
+          throw new Error('Could not verify administrator session')
+        }
+        return
+      }
+
+      const admin = await response.json()
+
+      if (!isActive) return
+
+      setCurrentAdmin(admin)
+
+      // Retrieve the session's CSRF security token
+      await getCsrfToken()
+
+      // Only load products if a password change is not required
+      if (!admin.must_change_password) {
+        await loadProducts()
+      }
+    } catch (err) {
+      if (isActive) {
+        setError(err.message)
+      }
+    } finally {
+      if (isActive) {
+        setAuthChecking(false)
+        setLoading(false)
+      }
+    }
+  }
+
+  initializeApp()
+
+  return () => {
+    isActive = false
+  }
+}, [])
 
   const handleImageUpload = async (event, product) => {
     const file = event.target.files?.[0]
@@ -93,13 +306,14 @@ function App() {
       const formData = new FormData()
       formData.append('file', file)
 
-      const uploadResponse = await fetch(
-        `${API_URL}/api/upload-image`,
-        {
-          method: 'POST',
-          body: formData,
-        }
-      )
+      const uploadResponse = await fetch(`${API_URL}/api/upload-image`, {
+  method: 'POST',
+  credentials: 'include',
+  headers: {
+    'X-CSRF-Token': csrfToken,
+  },
+  body: formData,
+})
 
       const uploadResult = await uploadResponse.json()
 
@@ -113,19 +327,18 @@ function App() {
 
       setUploadMessage('Saving image to marketplace database...')
 
-      const updateResponse = await fetch(
-        `${API_URL}/api/products/update-image`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            row_number: Number(product.row_number),
-            image_url: uploadResult.image_url,
-          }),
-        }
-      )
+     const updateResponse = await fetch(`${API_URL}/api/products/update-image`, {
+  method: 'POST',
+  credentials: 'include',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-CSRF-Token': csrfToken,
+  },
+  body: JSON.stringify({
+    row_number: Number(product.row_number),
+        image_url: uploadResult.image_url,
+  }),
+})
 
       const updateResult = await updateResponse.json()
 
@@ -166,23 +379,21 @@ function App() {
     setDecisionMessage(`Processing ${action} decision...`)
 
     try {
-      const response = await fetch(
-        `${API_URL}/api/products/update-status`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-  product_id: product.product_id,
-  row_number: product.row_number,
-  product_name: product.product_name,
-  decision,
-  admin_identity: 'Administrator',
-  admin_notes: adminNotes.trim(),
-}),
-        }
-      )
+      const response = await fetch(`${API_URL}/api/products/update-status`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken,
+        },
+        body: JSON.stringify({
+          product_id: product.product_id,
+          row_number: product.row_number,
+          product_name: product.product_name,
+          decision,
+          admin_notes: adminNotes.trim(),
+        }),
+      })
 
       const result = await response.json()
 
@@ -326,6 +537,116 @@ function App() {
       .replaceAll('_', ' ')
       .replace(/\b\w/g, (letter) => letter.toUpperCase())
 
+  // Show session verification screen
+  if (authChecking) {
+    return (
+      <div className="auth-screen">
+        <h2>8 Market Days</h2>
+        <p>Verifying administrator session...</p>
+      </div>
+    )
+  }
+
+  // Show administrator login screen
+  if (!currentAdmin) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <h1>8 Market Days</h1>
+          <h2>Administrator Login</h2>
+          <p>Sign in to access the marketplace dashboard.</p>
+
+          <form onSubmit={handleLogin}>
+            <label>Username</label>
+            <input
+              type="text"
+              value={loginUsername}
+              onChange={(e) => setLoginUsername(e.target.value)}
+              placeholder="Enter your username"
+              required
+            />
+
+            <label>Password</label>
+            <input
+              type={showLoginPassword ? 'text' : 'password'}
+              value={loginPassword}
+              onChange={(e) => setLoginPassword(e.target.value)}
+              placeholder="Enter your password"
+              required
+            />
+
+            {loginError && (
+              <p className="auth-error">{loginError}</p>
+            )}
+
+            <button type="submit" disabled={loginLoading}>
+              {loginLoading ? 'Signing in...' : 'Sign In'}
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
+  // Mandatory password change screen
+  if (currentAdmin?.must_change_password) {
+    return (
+      <div className="auth-screen">
+        <div className="auth-card">
+          <h1>8 Market Days</h1>
+          <h2>Change Your Password</h2>
+          <p>
+            You must change your temporary password before accessing
+            the administrator dashboard.
+          </p>
+
+          <form onSubmit={handleChangePassword}>
+            <label>Current Password</label>
+            <input
+              type={showCurrentPassword ? 'text' : 'password'}
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              placeholder="Enter current password"
+              required
+            />
+
+            <label>New Password</label>
+            <input
+              type={showNewPassword ? 'text' : 'password'}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Minimum 12 characters"
+              required
+              minLength={12}
+            />
+
+            <label>Confirm New Password</label>
+            <input
+              type={showConfirmNewPassword ? 'text' : 'password'}
+              value={confirmNewPassword}
+              onChange={(e) => setConfirmNewPassword(e.target.value)}
+              placeholder="Confirm new password"
+              required
+              minLength={12}
+            />
+
+            {passwordError && (
+              <p className="auth-error">{passwordError}</p>
+            )}
+
+            {passwordMessage && (
+              <p className="success-message">{passwordMessage}</p>
+            )}
+
+            <button type="submit">
+              Change Password
+            </button>
+          </form>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="dashboard">
       <aside className="sidebar">
@@ -355,10 +676,18 @@ function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className="avatar">AD</div>
+          <div className="avatar">
+            {currentAdmin?.full_name
+              ?.split(' ')
+              .map((name) => name[0])
+              .join('')
+              .slice(0, 2)
+              .toUpperCase()}
+          </div>
+
           <div>
-            <strong>Administrator</strong>
-            <small>System Manager</small>
+            <strong>{currentAdmin?.full_name || 'Administrator'}</strong>
+            <small>{currentAdmin?.role || 'System Manager'}</small>
           </div>
         </div>
       </aside>
@@ -372,7 +701,23 @@ function App() {
 
           <div className="admin-profile">
             <span className="notification">♧</span>
-            <span className="avatar">AD</span>
+
+            <span className="avatar">
+              {currentAdmin?.full_name
+                ?.split(' ')
+                .map((name) => name[0])
+                .join('')
+                .slice(0, 2)
+                .toUpperCase()}
+            </span>
+
+            <button
+              type="button"
+              className="logout-button"
+              onClick={handleLogout}
+            >
+              Logout
+            </button>
           </div>
         </header>
 
