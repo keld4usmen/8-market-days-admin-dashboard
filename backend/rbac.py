@@ -32,7 +32,10 @@ ROLE_PERMISSIONS: Mapping[str, frozenset[str]] = MappingProxyType({
         APPROVE_REJECT_PRODUCTS,
         UPLOAD_REPLACE_PRODUCT_IMAGES,
     }),
-    MODERATOR: frozenset({APPROVE_REJECT_PRODUCTS}),
+    MODERATOR: frozenset({
+        APPROVE_REJECT_PRODUCTS,
+        UPLOAD_REPLACE_PRODUCT_IMAGES,
+    }),
     VIEWER: frozenset(),
 })
 

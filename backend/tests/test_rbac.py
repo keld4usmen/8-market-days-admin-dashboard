@@ -55,7 +55,13 @@ from security import hash_password
                 UPLOAD_REPLACE_PRODUCT_IMAGES,
             },
         ),
-        (MODERATOR, {APPROVE_REJECT_PRODUCTS}),
+        (
+            MODERATOR,
+            {
+                APPROVE_REJECT_PRODUCTS,
+                UPLOAD_REPLACE_PRODUCT_IMAGES,
+            },
+        ),
         (VIEWER, set()),
     ],
 )
@@ -63,6 +69,19 @@ def test_canonical_roles_and_permissions(role, permissions):
     assert role in CANONICAL_ROLES
     assert normalize_role(role) == role
     assert ROLE_PERMISSIONS[role] == permissions
+
+
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        (APPROVE_REJECT_PRODUCTS, True),
+        (UPLOAD_REPLACE_PRODUCT_IMAGES, True),
+        (VIEW_AUDIT_RECORDS, False),
+        (MANAGE_ADMINISTRATORS, False),
+    ],
+)
+def test_moderator_permissions(permission, expected):
+    assert has_permission(MODERATOR, permission) is expected
 
 
 def test_legacy_role_normalizes_to_moderator():
