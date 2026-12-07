@@ -200,6 +200,7 @@ def get_current_admin(
         )
 
     request.state.admin_session = session_record
+    request.state.admin = admin
 
     return admin
 

@@ -16,6 +16,10 @@ from auth import (
     require_password_changed,
     require_password_changed_csrf,
 )
+from rbac import (
+    require_product_decisions,
+    require_product_image_management,
+)
 from security import (
     get_trusted_frontend_origins,
     require_trusted_origin,
@@ -139,6 +143,7 @@ async def upload_product_image(
     file: UploadFile = File(...),
     admin=Depends(require_password_changed_csrf),
     trusted_origin=Depends(require_trusted_origin),
+    authorized_admin=Depends(require_product_image_management),
 ):
     # Check Cloudinary configuration
     cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
@@ -218,6 +223,7 @@ def update_product_image(
     data: ProductImageUpdate,
     admin=Depends(require_password_changed_csrf),
     trusted_origin=Depends(require_trusted_origin),
+    authorized_admin=Depends(require_product_image_management),
 ):
 
     webhook_url = os.getenv("N8N_UPDATE_IMAGE_URL")
@@ -307,6 +313,7 @@ def update_product_status(
     data: ProductStatusUpdate,
     admin=Depends(require_password_changed_csrf),
     trusted_origin=Depends(require_trusted_origin),
+    authorized_admin=Depends(require_product_decisions),
 ):
     webhook_url = os.getenv("N8N_UPDATE_STATUS_URL")
     header_name = os.getenv("N8N_ADMIN_HEADER_NAME")

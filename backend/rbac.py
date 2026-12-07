@@ -71,6 +71,10 @@ def _get_authenticated_admin(
     request: Request,
     db: Session = Depends(get_db),
 ) -> AdminUser:
+    admin = getattr(request.state, "admin", None)
+    if admin is not None:
+        return admin
+
     from auth import get_current_admin
 
     return get_current_admin(request, db)
