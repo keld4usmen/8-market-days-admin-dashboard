@@ -178,6 +178,7 @@ def mutation_request(client, route, csrf_token, *, origin=TRUSTED_ORIGIN, csrf=T
             "row_number": 2,
             "product_name": "Test Product",
             "decision": "approved",
+            "admin_identity": "Submitted Administrator",
             "admin_notes": "Reviewed",
         },
     )
@@ -347,6 +348,95 @@ def test_mutation_routes_preserve_existing_external_payloads(
         "folder": "8-market-days/products",
         "resource_type": "image",
     }
+
+
+def test_product_json_models_reject_invalid_payloads(
+    product_client,
+    mocked_integrations,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+    headers = {
+        "origin": TRUSTED_ORIGIN,
+        "X-CSRF-Token": csrf_token,
+    }
+    image_route = "/api/products/update-image"
+    status_route = "/api/products/update-status"
+    image_url = "https://res.cloudinary.com/test/image/upload/example.jpg"
+    valid_status = {
+        "product_id": "prod-1",
+        "row_number": 2,
+        "product_name": "Test Product",
+        "decision": "approved",
+        "admin_identity": "Product User",
+        "admin_notes": "Reviewed",
+    }
+    invalid_requests = [
+        (image_route, {"image_url": image_url}),
+        (image_route, {"row_number": 2}),
+        (image_route, {"row_number": 2, "image_url": ""}),
+        (image_route, {"row_number": 1, "image_url": image_url}),
+        (image_route, {"row_number": 0, "image_url": image_url}),
+        (image_route, {"row_number": 2, "image_url": "i" * 2049}),
+        (
+            image_route,
+            {"row_number": 2, "image_url": image_url, "unexpected": True},
+        ),
+        (
+            status_route,
+            {"row_number": 2, "decision": "approved"},
+        ),
+        (
+            status_route,
+            {"product_id": "prod-1", "decision": "approved"},
+        ),
+        (
+            status_route,
+            {"product_id": "prod-1", "row_number": 2},
+        ),
+        (
+            status_route,
+            {**valid_status, "product_id": ""},
+        ),
+        (
+            status_route,
+            {**valid_status, "product_id": "p" * 121},
+        ),
+        (
+            status_route,
+            {**valid_status, "row_number": 1},
+        ),
+        (
+            status_route,
+            {**valid_status, "decision": "pending"},
+        ),
+        (
+            status_route,
+            {**valid_status, "decision": ""},
+        ),
+        (
+            status_route,
+            {**valid_status, "product_name": "n" * 201},
+        ),
+        (
+            status_route,
+            {**valid_status, "admin_identity": "a" * 151},
+        ),
+        (
+            status_route,
+            {**valid_status, "admin_notes": "n" * 2001},
+        ),
+        (
+            status_route,
+            {**valid_status, "unexpected": True},
+        ),
+    ]
+
+    for route, payload in invalid_requests:
+        response = client.post(route, headers=headers, json=payload)
+        assert response.status_code == 422, (route, payload)
+
+    assert not mocked_integrations["post"]
 
 
 def test_unsupported_role_fails_closed_on_product_routes(

@@ -87,6 +87,88 @@ def test_normal_login(tmp_path):
     assert "csrf_token" in response.json()
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"password": "ValidPassword123"},
+        {"username": "administrator"},
+        {"username": "", "password": "ValidPassword123"},
+        {"username": "administrator", "password": ""},
+        {"username": "u" * 81, "password": "ValidPassword123"},
+        {"username": "administrator", "password": "p" * 1025},
+        {
+            "username": "administrator",
+            "password": "ValidPassword123",
+            "unexpected": True,
+        },
+    ],
+)
+def test_login_request_model_rejects_invalid_payloads(tmp_path, payload):
+    client, _ = build_login_test_app(tmp_path)
+
+    response = client.post("/api/auth/login", json=payload)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"current_password": "ValidPassword123"},
+        {"new_password": "AnotherValidPassword123"},
+        {"current_password": "", "new_password": "AnotherValidPassword123"},
+        {"current_password": "ValidPassword123", "new_password": ""},
+        {"current_password": "c" * 1025, "new_password": "AnotherValidPassword123"},
+        {"current_password": "ValidPassword123", "new_password": "n" * 1025},
+        {
+            "current_password": "ValidPassword123",
+            "new_password": "AnotherValidPassword123",
+            "unexpected": True,
+        },
+    ],
+)
+def test_change_password_request_model_rejects_invalid_payloads(
+    tmp_path,
+    payload,
+):
+    client, _ = build_login_test_app(tmp_path)
+    login = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "ValidPassword123"},
+    )
+    assert login.status_code == 200
+
+    response = client.post(
+        "/api/auth/change-password",
+        headers={"X-CSRF-Token": login.json()["csrf_token"]},
+        json=payload,
+    )
+
+    assert response.status_code == 422
+
+
+def test_change_password_request_model_requires_minimum_new_password_length(
+    tmp_path,
+):
+    client, _ = build_login_test_app(tmp_path)
+    login = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "ValidPassword123"},
+    )
+    assert login.status_code == 200
+
+    response = client.post(
+        "/api/auth/change-password",
+        headers={"X-CSRF-Token": login.json()["csrf_token"]},
+        json={
+            "current_password": "ValidPassword123",
+            "new_password": "short-pass",
+        },
+    )
+
+    assert response.status_code == 422
+
+
 def test_failed_login_uses_generic_response(tmp_path):
     client, _ = build_login_test_app(tmp_path)
 

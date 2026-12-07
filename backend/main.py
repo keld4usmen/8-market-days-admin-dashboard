@@ -1,6 +1,6 @@
-from pydantic import BaseModel
 import os
 from pathlib import Path
+from typing import Literal
 
 import requests
 import cloudinary
@@ -9,6 +9,7 @@ import cloudinary.uploader
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from auth import router as auth_router
 from database import Base, engine
 import models
@@ -213,8 +214,10 @@ async def upload_product_image(
         )
     # Request model for updating a product image
 class ProductImageUpdate(BaseModel):
-    row_number: int
-    image_url: str
+    model_config = ConfigDict(extra="forbid")
+
+    row_number: int = Field(ge=2)
+    image_url: str = Field(min_length=1, max_length=2048)
 
 
 # Update product image URL through n8n
@@ -301,12 +304,21 @@ def update_product_image(
             detail="n8n returned an invalid JSON response."
          )
 class ProductStatusUpdate(BaseModel):
-    product_id: str
-    row_number: int
-    product_name: str = ""
-    decision: str
-    admin_identity: str = "Administrator"
-    admin_notes: str = ""
+    model_config = ConfigDict(extra="forbid")
+
+    product_id: str = Field(min_length=1, max_length=120)
+    row_number: int = Field(ge=2)
+    product_name: str = Field(default="", max_length=200)
+    decision: Literal["approved", "rejected"]
+    admin_identity: str = Field(default="Administrator", max_length=150)
+    admin_notes: str = Field(default="", max_length=2000)
+
+    @field_validator("decision", mode="before")
+    @classmethod
+    def normalize_decision(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 @app.post("/api/products/update-status")
 def update_product_status(
