@@ -1,4 +1,6 @@
 import os
+import logging
+import socket
 import warnings
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -12,6 +14,14 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.concurrency import run_in_threadpool
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    MaxRetryError,
+    NewConnectionError,
+    ReadTimeoutError,
+)
+from urllib3.util import Timeout
 from auth import router as auth_router
 from database import Base, engine
 import models
@@ -31,11 +41,16 @@ from security import (
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 IMAGE_READ_CHUNK_SIZE = 64 * 1024
 MAX_IMAGE_PIXELS = 40_000_000
+logger = logging.getLogger(__name__)
 IMAGE_FORMATS_BY_CONTENT_TYPE = {
     "image/jpeg": "JPEG",
     "image/png": "PNG",
     "image/webp": "WEBP",
 }
+
+
+class InvalidCloudinaryResponse(Exception):
+    pass
 
 
 def validate_image_content(image_file: BinaryIO, content_type: str) -> None:
@@ -67,6 +82,40 @@ def validate_image_content(image_file: BinaryIO, content_type: str) -> None:
             status_code=400,
             detail="The uploaded file is not a valid supported image.",
         ) from exc
+
+
+def _is_cloudinary_timeout(exception: BaseException) -> bool:
+    pending = [exception]
+    visited = set()
+
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+
+        if isinstance(current, ReadTimeoutError):
+            return True
+        if (
+            isinstance(current, ConnectTimeoutError)
+            and not isinstance(current, NewConnectionError)
+        ):
+            return True
+        if isinstance(current, socket.timeout):
+            return True
+
+        for chained_exception in (
+            current.__cause__,
+            current.__context__,
+        ):
+            if isinstance(chained_exception, BaseException):
+                pending.append(chained_exception)
+
+        if isinstance(current, MaxRetryError):
+            if isinstance(current.reason, BaseException):
+                pending.append(current.reason)
+
+    return False
 
 
 def _validate_image_properties(
@@ -261,12 +310,23 @@ async def upload_product_image(
         validate_image_content(file.file, file.content_type)
         await file.seek(0)
 
-        # Upload image to Cloudinary
-        result = cloudinary.uploader.upload(
+        # Keep the upload stream open until the worker thread finishes.
+        result = await run_in_threadpool(
+            cloudinary.uploader.upload,
             file.file,
             folder="8-market-days/products",
-            resource_type="image"
+            resource_type="image",
+            timeout=Timeout(connect=10, read=60),
         )
+
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("secure_url"), str)
+            or not result["secure_url"].strip()
+            or not isinstance(result.get("public_id"), str)
+            or not result["public_id"].strip()
+        ):
+            raise InvalidCloudinaryResponse()
 
         return {
             "success": True,
@@ -279,14 +339,29 @@ async def upload_product_image(
     except HTTPException:
         raise
     except Exception as exc:
-        print(
-            f"Cloudinary upload diagnostic: "
-            f"{type(exc).__name__}: {exc}"
+        category = (
+            "timeout"
+            if _is_cloudinary_timeout(exc)
+            else (
+                "invalid_response"
+                if isinstance(exc, InvalidCloudinaryResponse)
+                else "upstream_error"
+            )
         )
+        logger.error(
+            "cloudinary_upload_failed category=%s exception_class=%s",
+            category,
+            type(exc).__name__,
+        )
+        if category == "timeout":
+            raise HTTPException(
+                status_code=504,
+                detail="Image upload timed out.",
+            ) from None
         raise HTTPException(
             status_code=502,
-            detail="Image upload failed. Check backend terminal for diagnostic."
-        )
+            detail="Image upload failed.",
+        ) from None
     finally:
         await file.close()
     # Request model for updating a product image

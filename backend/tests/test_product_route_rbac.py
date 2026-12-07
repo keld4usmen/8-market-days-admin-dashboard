@@ -1,11 +1,14 @@
 import asyncio
 from io import BytesIO
+import logging
 import os
 from pathlib import Path
 import sys
 import struct
+import threading
 import zlib
 
+from cloudinary.exceptions import AuthorizationRequired, Error as CloudinaryError
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -14,6 +17,13 @@ from sqlalchemy import select
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from starlette.datastructures import Headers
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    MaxRetryError,
+    NewConnectionError,
+    ReadTimeoutError,
+)
+from urllib3.util import Timeout
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
@@ -169,6 +179,8 @@ def mocked_integrations(monkeypatch):
         "post": [],
         "cloudinary": [],
         "cloudinary_positions": [],
+        "cloudinary_thread_ids": [],
+        "cloudinary_closed_states": [],
     }
 
     class MockResponse:
@@ -195,6 +207,8 @@ def mocked_integrations(monkeypatch):
         uploaded_file = args[0]
         if hasattr(uploaded_file, "read"):
             calls["cloudinary_positions"].append(uploaded_file.tell())
+            calls["cloudinary_thread_ids"].append(threading.get_ident())
+            calls["cloudinary_closed_states"].append(uploaded_file.closed)
             uploaded_file = uploaded_file.read()
         calls["cloudinary"].append(((uploaded_file,), kwargs))
         return {
@@ -421,6 +435,11 @@ def test_mutation_routes_preserve_existing_external_payloads(
     upload_args, upload_kwargs = mocked_integrations["cloudinary"][0]
     assert upload_args == (make_image_bytes("JPEG"),)
     assert mocked_integrations["cloudinary_positions"] == [0]
+    assert mocked_integrations["cloudinary_closed_states"] == [False]
+    timeout = upload_kwargs.pop("timeout")
+    assert isinstance(timeout, Timeout)
+    assert timeout.connect_timeout == 10
+    assert timeout.read_timeout == 60
     assert upload_kwargs == {
         "folder": "8-market-days/products",
         "resource_type": "image",
@@ -528,6 +547,234 @@ def test_image_upload_closes_file_after_content_type_validation_error(
     assert error.value.status_code == 400
     assert upload.file.closed
     assert not mocked_integrations["cloudinary"]
+
+
+def test_cloudinary_upload_runs_in_worker_thread(
+    product_client,
+    mocked_integrations,
+    monkeypatch,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+    endpoint_thread_ids = []
+    original_run_in_threadpool = main.run_in_threadpool
+
+    async def record_endpoint_thread(func, *args, **kwargs):
+        endpoint_thread_ids.append(threading.get_ident())
+        return await original_run_in_threadpool(func, *args, **kwargs)
+
+    monkeypatch.setattr(main, "run_in_threadpool", record_endpoint_thread)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={
+            "file": (
+                "product.jpg",
+                make_image_bytes("JPEG"),
+                "image/jpeg",
+            )
+        },
+    )
+
+    assert response.status_code == 200
+    assert endpoint_thread_ids
+    assert mocked_integrations["cloudinary_thread_ids"]
+    assert mocked_integrations["cloudinary_closed_states"] == [False]
+    assert (
+        mocked_integrations["cloudinary_thread_ids"][0]
+        != endpoint_thread_ids[0]
+    )
+
+
+def raise_cloudinary_error_from(cause, message):
+    try:
+        raise cause
+    except Exception as original_error:
+        raise CloudinaryError(message) from original_error
+
+
+@pytest.mark.parametrize(
+    (
+        "cause",
+        "expected_status",
+        "category",
+        "wrap_cloudinary_error",
+        "expected_exception_class",
+    ),
+    [
+        (
+            MaxRetryError(
+                None,
+                "/upload",
+                ConnectTimeoutError(None, "connect timed out"),
+            ),
+            504,
+            "timeout",
+            True,
+            "Error",
+        ),
+        (
+            ReadTimeoutError(None, "/upload", "read timed out"),
+            504,
+            "timeout",
+            True,
+            "Error",
+        ),
+        (
+            NewConnectionError(None, "connection refused"),
+            502,
+            "upstream_error",
+            True,
+            "Error",
+        ),
+        (
+            AuthorizationRequired("simulated-cloud-secret"),
+            502,
+            "upstream_error",
+            False,
+            "AuthorizationRequired",
+        ),
+    ],
+    ids=[
+        "connect-timeout",
+        "read-timeout",
+        "connection-failure",
+        "cloudinary-authentication-error",
+    ],
+)
+def test_cloudinary_failures_are_classified_and_sanitized(
+    product_client,
+    mocked_integrations,
+    monkeypatch,
+    caplog,
+    cause,
+    expected_status,
+    category,
+    wrap_cloudinary_error,
+    expected_exception_class,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+    simulated_secret = "simulated-cloud-secret"
+
+    def fail_upload(*args, **kwargs):
+        if wrap_cloudinary_error:
+            raise_cloudinary_error_from(
+                cause,
+                f"upstream details contain {simulated_secret}",
+            )
+        raise cause
+
+    monkeypatch.setattr(main.cloudinary.uploader, "upload", fail_upload)
+    caplog.set_level(logging.ERROR, logger="main")
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={
+            "file": (
+                "product.jpg",
+                make_image_bytes("JPEG"),
+                "image/jpeg",
+            )
+        },
+    )
+
+    assert response.status_code == expected_status
+    assert simulated_secret not in response.text
+    assert simulated_secret not in caplog.text
+    assert f"category={category}" in caplog.text
+    assert f"exception_class={expected_exception_class}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        [],
+        {"secure_url": "https://res.cloudinary.com/test/image/upload/example.jpg"},
+        {"secure_url": "", "public_id": "products/example"},
+    ],
+    ids=["none", "wrong-type", "missing-public-id", "empty-url"],
+)
+def test_incomplete_cloudinary_response_returns_controlled_error(
+    product_client,
+    mocked_integrations,
+    monkeypatch,
+    caplog,
+    result,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+    monkeypatch.setattr(
+        main.cloudinary.uploader,
+        "upload",
+        lambda *args, **kwargs: result,
+    )
+    caplog.set_level(logging.ERROR, logger="main")
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={
+            "file": (
+                "product.jpg",
+                make_image_bytes("JPEG"),
+                "image/jpeg",
+            )
+        },
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Image upload failed."
+    assert "invalid_response" in caplog.text
+    assert "InvalidCloudinaryResponse" in caplog.text
+
+
+def test_image_file_is_closed_after_cloudinary_failure(
+    product_client,
+    mocked_integrations,
+    monkeypatch,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+    upload_files = []
+
+    def fail_upload(upload_file, **kwargs):
+        upload_files.append(upload_file)
+        assert not upload_file.closed
+        raise CloudinaryError("simulated upstream error")
+
+    monkeypatch.setattr(main.cloudinary.uploader, "upload", fail_upload)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={
+            "file": (
+                "product.jpg",
+                make_image_bytes("JPEG"),
+                "image/jpeg",
+            )
+        },
+    )
+
+    assert response.status_code == 502
+    assert len(upload_files) == 1
+    assert upload_files[0].closed
 
 
 @pytest.mark.parametrize(
