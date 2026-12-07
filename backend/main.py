@@ -2,6 +2,7 @@ import os
 import logging
 import socket
 import warnings
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -25,6 +26,7 @@ from urllib3.util import Timeout
 from auth import router as auth_router
 from database import Base, engine
 import models
+from rate_limiting import create_redis_client
 from auth import (
     require_password_changed,
     require_password_changed_csrf,
@@ -34,6 +36,7 @@ from rbac import (
     require_product_image_management,
 )
 from security import (
+    get_environment,
     get_trusted_frontend_origins,
     require_trusted_origin,
 )
@@ -155,16 +158,34 @@ cloudinary.config(
     secure=True
 )
 
+def initialize_security_database():
+    Base.metadata.create_all(bind=engine)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    initialize_security_database()
+    # One shared client per process; None is permitted only for local development.
+    app.state.redis_client = None
+    redis_client = create_redis_client(get_environment())
+    app.state.redis_client = redis_client
+
+    try:
+        yield
+    finally:
+        try:
+            if redis_client is not None:
+                await redis_client.close()
+        finally:
+            app.state.redis_client = None
+
+
 app = FastAPI(
     title="8 Market Days Admin API",
     description="Backend API for marketplace administration",
-    version="1.1.0"
+    version="1.1.0",
+    lifespan=lifespan,
 )
-
-
-@app.on_event("startup")
-def initialize_security_database():
-    Base.metadata.create_all(bind=engine)
 
 
 app.include_router(auth_router)

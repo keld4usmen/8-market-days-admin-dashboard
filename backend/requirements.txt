@@ -7,6 +7,7 @@ click==8.5.1
 cloudinary==1.47.0
 fastapi==0.165.1
 h11==0.16.0
+httpx==0.28.1
 idna==3.20
 opentelemetry-api==1.45.3
 Pillow==13.0.0
@@ -20,6 +21,7 @@ starlette==1.10.0
 typing-inspection==0.4.5
 typing_extensions==4.16.0
 urllib3==2.8.0
+upstash-redis==1.10.0
 uvicorn==0.55.0
 argon2-cffi==25.1.0
 argon2-cffi-bindings==26.2.0

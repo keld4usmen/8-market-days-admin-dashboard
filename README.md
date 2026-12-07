@@ -213,6 +213,25 @@ ALLOW_MISSING_ORIGIN_HEADERS=false
 
 Missing Origin and Referer headers are rejected unless `ENVIRONMENT=development` and `ALLOW_MISSING_ORIGIN_HEADERS=true`. This exception is never permitted in production.
 
+### Upstash Redis
+
+The backend initializes an asynchronous Upstash Redis client as a shared
+service foundation for planned API rate limiting. **Rate-limit policies are
+not active yet.**
+
+Configure these backend environment variables:
+
+- `UPSTASH_REDIS_REST_URL`
+- `UPSTASH_REDIS_REST_TOKEN`
+
+In local development, both variables may be left unset; configuring only one
+is an error. Production requires both variables and will not start without
+them. The backend does not require a Redis network connection during startup.
+
+Keep both values in the backend's private environment configuration. Never
+expose them in frontend code, use `VITE_`-prefixed variables, or commit their
+values.
+
 ## API Endpoints
 
 | Method | Endpoint | Purpose |
