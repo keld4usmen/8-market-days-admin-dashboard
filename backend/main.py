@@ -1,6 +1,7 @@
 import os
+import warnings
 from pathlib import Path
-from typing import Literal
+from typing import BinaryIO, Literal
 
 import requests
 import cloudinary
@@ -9,6 +10,7 @@ import cloudinary.uploader
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from auth import router as auth_router
 from database import Base, engine
@@ -28,6 +30,69 @@ from security import (
 
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 IMAGE_READ_CHUNK_SIZE = 64 * 1024
+MAX_IMAGE_PIXELS = 40_000_000
+IMAGE_FORMATS_BY_CONTENT_TYPE = {
+    "image/jpeg": "JPEG",
+    "image/png": "PNG",
+    "image/webp": "WEBP",
+}
+
+
+def validate_image_content(image_file: BinaryIO, content_type: str) -> None:
+    expected_format = IMAGE_FORMATS_BY_CONTENT_TYPE[content_type]
+
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(image_file) as image:
+                _validate_image_properties(image, expected_format)
+                image.verify()
+
+            image_file.seek(0)
+            with Image.open(image_file) as image:
+                _validate_image_properties(image, expected_format)
+                image.load()
+    except HTTPException:
+        raise
+    except (
+        EOFError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+        OSError,
+        SyntaxError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is not a valid supported image.",
+        ) from exc
+
+
+def _validate_image_properties(
+    image: Image.Image,
+    expected_format: str,
+) -> None:
+    if image.format != expected_format:
+        raise HTTPException(
+            status_code=400,
+            detail="The image content does not match its declared content type.",
+        )
+
+    if image.width * image.height > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail="Image dimensions exceed the supported pixel limit.",
+        )
+
+    if (
+        getattr(image, "is_animated", False)
+        or getattr(image, "n_frames", 1) != 1
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Animated images are not supported.",
+        )
 
 # Load environment variables
 env_path = Path(__file__).with_name(".env")
@@ -163,13 +228,7 @@ async def upload_product_image(
             )
 
         # Allow common product image formats
-        allowed_types = [
-            "image/jpeg",
-            "image/png",
-            "image/webp"
-        ]
-
-        if file.content_type not in allowed_types:
+        if file.content_type not in IMAGE_FORMATS_BY_CONTENT_TYPE:
             raise HTTPException(
                 status_code=400,
                 detail="Only JPG, PNG and WEBP images are allowed."
@@ -198,6 +257,8 @@ async def upload_product_image(
                 detail="The uploaded file is empty."
             )
 
+        await file.seek(0)
+        validate_image_content(file.file, file.content_type)
         await file.seek(0)
 
         # Upload image to Cloudinary

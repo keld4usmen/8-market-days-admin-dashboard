@@ -3,14 +3,17 @@ from io import BytesIO
 import os
 from pathlib import Path
 import sys
+import struct
+import zlib
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from starlette.datastructures import Headers
-from fastapi import HTTPException
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
@@ -38,6 +41,60 @@ MUTATION_ROUTES = (
     "/api/upload-image",
     "/api/products/update-image",
 )
+
+
+def make_image_bytes(image_format, *, size=(2, 2), save_all=False):
+    output = BytesIO()
+    image = Image.new("RGB", size, color=(30, 80, 120))
+    if save_all:
+        second_frame = Image.new("RGB", size, color=(120, 80, 30))
+        image.save(
+            output,
+            format=image_format,
+            save_all=True,
+            append_images=[second_frame],
+            duration=100,
+            loop=0,
+        )
+    else:
+        image.save(output, format=image_format)
+    return output.getvalue()
+
+
+def jpeg_bytes_at_size(target_size):
+    jpeg = make_image_bytes("JPEG")
+    remaining = target_size - len(jpeg)
+    comment_segments = []
+
+    while remaining > 65_537:
+        segment_size = 65_537
+        leftover = remaining - segment_size
+        if 0 < leftover < 4:
+            segment_size -= 4 - leftover
+        payload_size = segment_size - 4
+        comment_segments.append(
+            b"\xff\xfe"
+            + (payload_size + 2).to_bytes(2, "big")
+            + b"\0" * payload_size
+        )
+        remaining -= segment_size
+
+    payload_size = remaining - 4
+    comment_segments.append(
+        b"\xff\xfe"
+        + (payload_size + 2).to_bytes(2, "big")
+        + b"\0" * payload_size
+    )
+
+    return jpeg[:2] + b"".join(comment_segments) + jpeg[2:]
+
+
+def png_with_dimensions(width, height):
+    png = bytearray(make_image_bytes("PNG"))
+    struct.pack_into(">II", png, 16, width, height)
+    checksum = zlib.crc32(png[12:29]) & 0xFFFFFFFF
+    struct.pack_into(">I", png, 29, checksum)
+    return bytes(png)
 
 
 @pytest.fixture
@@ -107,7 +164,12 @@ def product_client(tmp_path, monkeypatch, request):
 
 @pytest.fixture
 def mocked_integrations(monkeypatch):
-    calls = {"get": [], "post": [], "cloudinary": []}
+    calls = {
+        "get": [],
+        "post": [],
+        "cloudinary": [],
+        "cloudinary_positions": [],
+    }
 
     class MockResponse:
         status_code = 200
@@ -132,6 +194,7 @@ def mocked_integrations(monkeypatch):
     def mock_upload(*args, **kwargs):
         uploaded_file = args[0]
         if hasattr(uploaded_file, "read"):
+            calls["cloudinary_positions"].append(uploaded_file.tell())
             uploaded_file = uploaded_file.read()
         calls["cloudinary"].append(((uploaded_file,), kwargs))
         return {
@@ -166,7 +229,13 @@ def mutation_request(client, route, csrf_token, *, origin=TRUSTED_ORIGIN, csrf=T
         return client.post(
             route,
             headers=headers,
-            files={"file": ("product.jpg", b"test-image", "image/jpeg")},
+            files={
+                "file": (
+                    "product.jpg",
+                    make_image_bytes("JPEG"),
+                    "image/jpeg",
+                )
+            },
         )
     if route == "/api/products/update-image":
         return client.post(
@@ -350,7 +419,8 @@ def test_mutation_routes_preserve_existing_external_payloads(
         "image_url": "https://res.cloudinary.com/test/image/upload/example.jpg",
     }
     upload_args, upload_kwargs = mocked_integrations["cloudinary"][0]
-    assert upload_args == (b"test-image",)
+    assert upload_args == (make_image_bytes("JPEG"),)
+    assert mocked_integrations["cloudinary_positions"] == [0]
     assert upload_kwargs == {
         "folder": "8-market-days/products",
         "resource_type": "image",
@@ -358,24 +428,33 @@ def test_mutation_routes_preserve_existing_external_payloads(
 
 
 @pytest.mark.parametrize(
-    ("image_data", "expected_status"),
+    ("case", "expected_status"),
     [
-        (b"", 400),
-        (b"small image", 200),
-        (b"x" * (10 * 1024 * 1024), 200),
-        (b"x" * (10 * 1024 * 1024 + 1), 413),
-        (b"x" * (12 * 1024 * 1024), 413),
+        ("empty", 400),
+        ("small", 200),
+        ("exact-limit", 200),
+        ("one-byte-over", 413),
+        ("larger-oversized", 413),
     ],
     ids=["empty", "small", "exact-limit", "one-byte-over", "larger-oversized"],
 )
 def test_image_upload_enforces_size_limit(
     product_client,
     mocked_integrations,
-    image_data,
+    case,
     expected_status,
 ):
     client, _ = product_client
     csrf_token = login(client)
+    image_data = make_image_bytes("JPEG")
+    if case == "empty":
+        image_data = b""
+    elif case == "exact-limit":
+        image_data = jpeg_bytes_at_size(main.MAX_IMAGE_SIZE_BYTES)
+    elif case == "one-byte-over":
+        image_data = jpeg_bytes_at_size(main.MAX_IMAGE_SIZE_BYTES + 1)
+    elif case == "larger-oversized":
+        image_data = b"x" * (12 * 1024 * 1024)
 
     response = client.post(
         "/api/upload-image",
@@ -406,7 +485,13 @@ def test_image_upload_success_response_remains_compatible(
             "origin": TRUSTED_ORIGIN,
             "X-CSRF-Token": csrf_token,
         },
-        files={"file": ("product.jpg", b"small image", "image/jpeg")},
+        files={
+            "file": (
+                "product.jpg",
+                make_image_bytes("JPEG"),
+                "image/jpeg",
+            )
+        },
     )
 
     assert response.status_code == 200
@@ -442,6 +527,87 @@ def test_image_upload_closes_file_after_content_type_validation_error(
 
     assert error.value.status_code == 400
     assert upload.file.closed
+    assert not mocked_integrations["cloudinary"]
+
+
+@pytest.mark.parametrize(
+    ("image_format", "content_type"),
+    [
+        ("JPEG", "image/jpeg"),
+        ("PNG", "image/png"),
+        ("WEBP", "image/webp"),
+    ],
+)
+def test_image_upload_accepts_supported_image_formats(
+    product_client,
+    mocked_integrations,
+    image_format,
+    content_type,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={
+            "file": (
+                "product",
+                make_image_bytes(image_format),
+                content_type,
+            )
+        },
+    )
+
+    assert response.status_code == 200
+    assert len(mocked_integrations["cloudinary"]) == 1
+    assert mocked_integrations["cloudinary_positions"] == [0]
+
+
+@pytest.mark.parametrize(
+    ("image_data", "content_type"),
+    [
+        (make_image_bytes("PNG"), "image/jpeg"),
+        (b"not an image", "image/jpeg"),
+        (make_image_bytes("JPEG")[:-2], "image/jpeg"),
+        (make_image_bytes("GIF"), "image/jpeg"),
+        (png_with_dimensions(8000, 5001), "image/png"),
+        (
+            make_image_bytes("WEBP", save_all=True),
+            "image/webp",
+        ),
+    ],
+    ids=[
+        "mime-signature-mismatch",
+        "corrupt-image",
+        "truncated-image",
+        "unsupported-image-format",
+        "pixel-limit",
+        "animated-webp",
+    ],
+)
+def test_image_upload_rejects_invalid_image_content(
+    product_client,
+    mocked_integrations,
+    image_data,
+    content_type,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={"file": ("product", image_data, content_type)},
+    )
+
+    assert response.status_code == 400
     assert not mocked_integrations["cloudinary"]
 
 
