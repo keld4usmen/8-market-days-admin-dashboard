@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from database import get_db
 from models import AdminSession, AdminUser, LoginAttempt
+from rbac import normalize_role
 from security import (
     generate_secure_token,
     hash_password,
@@ -47,12 +48,6 @@ def utc_now():
 
 def normalize_username(username: str) -> str:
     return username.strip().lower()
-
-
-def get_effective_role(role: str) -> str:
-    if role == "Product Reviewer":
-        return "Moderator"
-    return role
 
 
 def get_client_ip(request: Request) -> str:
@@ -198,6 +193,12 @@ def get_current_admin(
             detail="Administrator account is inactive.",
         )
 
+    if normalize_role(admin.role) is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Administrator account has an unsupported role.",
+        )
+
     request.state.admin_session = session_record
 
     return admin
@@ -295,6 +296,7 @@ def login(
     password_valid = (
         admin is not None
         and admin.is_active
+        and normalize_role(admin.role) is not None
         and verify_password(data.password, admin.password_hash)
     )
 
@@ -358,7 +360,7 @@ def login(
             "id": admin.id,
             "username": admin.username,
             "full_name": admin.full_name,
-            "role": get_effective_role(admin.role),
+            "role": normalize_role(admin.role),
             "must_change_password": admin.must_change_password,
         },
     }
@@ -372,7 +374,7 @@ def get_me(
         "id": admin.id,
         "username": admin.username,
         "full_name": admin.full_name,
-        "role": get_effective_role(admin.role),
+        "role": normalize_role(admin.role),
         "must_change_password": admin.must_change_password,
     }
 

@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from database import SessionLocal
 from models import AdminUser
+from rbac import SUPER_ADMIN
 from security import hash_password
 
 
@@ -14,7 +15,7 @@ def create_super_admin():
     try:
         existing_admin = db.scalar(
             select(AdminUser).where(
-                AdminUser.role == "Super Admin"
+                AdminUser.role == SUPER_ADMIN
             )
         )
 
@@ -52,7 +53,7 @@ def create_super_admin():
             username=username,
             full_name=full_name,
             password_hash=hash_password(password),
-            role="Super Admin",
+            role=SUPER_ADMIN,
             is_active=True,
             must_change_password=True,
         )

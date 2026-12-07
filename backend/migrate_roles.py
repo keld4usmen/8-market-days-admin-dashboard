@@ -9,10 +9,16 @@ from sqlalchemy.orm import Session
 
 from database import SessionLocal
 from models import AdminUser
+from rbac import (
+    CANONICAL_ROLES,
+    LEGACY_MODERATOR_ROLE,
+    MODERATOR,
+    SUPER_ADMIN,
+)
 
-LEGACY_ROLE = "Product Reviewer"
-MIGRATED_ROLE = "Moderator"
-APPROVED_ROLES = ("Super Admin", "Admin", "Moderator", "Viewer")
+LEGACY_ROLE = LEGACY_MODERATOR_ROLE
+MIGRATED_ROLE = MODERATOR
+APPROVED_ROLES = CANONICAL_ROLES
 
 
 class MigrationError(RuntimeError):
@@ -46,7 +52,7 @@ def _active_super_admin_count(db: Session) -> int:
     return (
         db.scalar(
             select(func.count(AdminUser.id)).where(
-                AdminUser.role == "Super Admin",
+                AdminUser.role == SUPER_ADMIN,
                 AdminUser.is_active.is_(True),
             )
         )
