@@ -1,3 +1,5 @@
+import asyncio
+from io import BytesIO
 import os
 from pathlib import Path
 import sys
@@ -7,6 +9,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from starlette.datastructures import Headers
+from fastapi import HTTPException
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
@@ -126,7 +130,10 @@ def mocked_integrations(monkeypatch):
         return MockResponse({"success": True})
 
     def mock_upload(*args, **kwargs):
-        calls["cloudinary"].append((args, kwargs))
+        uploaded_file = args[0]
+        if hasattr(uploaded_file, "read"):
+            uploaded_file = uploaded_file.read()
+        calls["cloudinary"].append(((uploaded_file,), kwargs))
         return {
             "secure_url": "https://res.cloudinary.com/test/image/upload/example.jpg",
             "public_id": "products/example",
@@ -348,6 +355,94 @@ def test_mutation_routes_preserve_existing_external_payloads(
         "folder": "8-market-days/products",
         "resource_type": "image",
     }
+
+
+@pytest.mark.parametrize(
+    ("image_data", "expected_status"),
+    [
+        (b"", 400),
+        (b"small image", 200),
+        (b"x" * (10 * 1024 * 1024), 200),
+        (b"x" * (10 * 1024 * 1024 + 1), 413),
+        (b"x" * (12 * 1024 * 1024), 413),
+    ],
+    ids=["empty", "small", "exact-limit", "one-byte-over", "larger-oversized"],
+)
+def test_image_upload_enforces_size_limit(
+    product_client,
+    mocked_integrations,
+    image_data,
+    expected_status,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={"file": ("product.jpg", image_data, "image/jpeg")},
+    )
+
+    assert response.status_code == expected_status
+    if expected_status != 200:
+        assert not mocked_integrations["cloudinary"]
+    else:
+        assert len(mocked_integrations["cloudinary"]) == 1
+
+
+def test_image_upload_success_response_remains_compatible(
+    product_client,
+    mocked_integrations,
+):
+    client, _ = product_client
+    csrf_token = login(client)
+
+    response = client.post(
+        "/api/upload-image",
+        headers={
+            "origin": TRUSTED_ORIGIN,
+            "X-CSRF-Token": csrf_token,
+        },
+        files={"file": ("product.jpg", b"small image", "image/jpeg")},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "success": True,
+        "message": "Product image uploaded successfully.",
+        "image_url": "https://res.cloudinary.com/test/image/upload/example.jpg",
+        "public_id": "products/example",
+        "format": "jpg",
+        "size": 12,
+    }
+
+
+def test_image_upload_closes_file_after_content_type_validation_error(
+    product_client,
+    mocked_integrations,
+):
+    upload = main.UploadFile(
+        file=BytesIO(b"image"),
+        filename="product.gif",
+        headers=Headers({"content-type": "image/gif"}),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(
+            main.upload_product_image(
+                file=upload,
+                admin=None,
+                trusted_origin=None,
+                authorized_admin=None,
+            )
+        )
+
+    assert error.value.status_code == 400
+    assert upload.file.closed
+    assert not mocked_integrations["cloudinary"]
 
 
 def test_product_json_models_reject_invalid_payloads(

@@ -25,6 +25,10 @@ from security import (
     get_trusted_frontend_origins,
     require_trusted_origin,
 )
+
+MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
+IMAGE_READ_CHUNK_SIZE = 64 * 1024
+
 # Load environment variables
 env_path = Path(__file__).with_name(".env")
 load_dotenv(env_path)
@@ -146,51 +150,59 @@ async def upload_product_image(
     trusted_origin=Depends(require_trusted_origin),
     authorized_admin=Depends(require_product_image_management),
 ):
-    # Check Cloudinary configuration
-    cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
-    api_key = os.getenv("CLOUDINARY_API_KEY")
-    api_secret = os.getenv("CLOUDINARY_API_SECRET")
-
-    if not all([cloud_name, api_key, api_secret]):
-        raise HTTPException(
-            status_code=500,
-            detail="Cloudinary settings are missing from backend .env."
-        )
-
-    # Allow common product image formats
-    allowed_types = [
-        "image/jpeg",
-        "image/png",
-        "image/webp"
-    ]
-
-    if file.content_type not in allowed_types:
-        raise HTTPException(
-            status_code=400,
-            detail="Only JPG, PNG and WEBP images are allowed."
-        )
-
-    # Read image and enforce a 10 MB limit
-    image_data = await file.read()
-
-    if not image_data:
-        raise HTTPException(
-            status_code=400,
-            detail="The uploaded file is empty."
-        )
-
-    max_size = 10 * 1024 * 1024
-
-    if len(image_data) > max_size:
-        raise HTTPException(
-            status_code=413,
-            detail="Image must not exceed 10 MB."
-        )
-
     try:
+        # Check Cloudinary configuration
+        cloud_name = os.getenv("CLOUDINARY_CLOUD_NAME")
+        api_key = os.getenv("CLOUDINARY_API_KEY")
+        api_secret = os.getenv("CLOUDINARY_API_SECRET")
+
+        if not all([cloud_name, api_key, api_secret]):
+            raise HTTPException(
+                status_code=500,
+                detail="Cloudinary settings are missing from backend .env."
+            )
+
+        # Allow common product image formats
+        allowed_types = [
+            "image/jpeg",
+            "image/png",
+            "image/webp"
+        ]
+
+        if file.content_type not in allowed_types:
+            raise HTTPException(
+                status_code=400,
+                detail="Only JPG, PNG and WEBP images are allowed."
+            )
+
+        image_size = 0
+        while True:
+            read_size = min(
+                IMAGE_READ_CHUNK_SIZE,
+                MAX_IMAGE_SIZE_BYTES - image_size + 1,
+            )
+            chunk = await file.read(read_size)
+            if not chunk:
+                break
+
+            image_size += len(chunk)
+            if image_size > MAX_IMAGE_SIZE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image must not exceed 10 MB."
+                )
+
+        if image_size == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded file is empty."
+            )
+
+        await file.seek(0)
+
         # Upload image to Cloudinary
         result = cloudinary.uploader.upload(
-            image_data,
+            file.file,
             folder="8-market-days/products",
             resource_type="image"
         )
@@ -203,6 +215,8 @@ async def upload_product_image(
             "format": result.get("format"),
             "size": result.get("bytes")
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         print(
             f"Cloudinary upload diagnostic: "
@@ -212,6 +226,8 @@ async def upload_product_image(
             status_code=502,
             detail="Image upload failed. Check backend terminal for diagnostic."
         )
+    finally:
+        await file.close()
     # Request model for updating a product image
 class ProductImageUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
