@@ -37,7 +37,7 @@ class AdminUser(Base):
     )
 
     role: Mapped[str] = mapped_column(
-        String(30), nullable=False, default="Product Reviewer"
+        String(30), nullable=False, default="Moderator"
     )
 
     is_active: Mapped[bool] = mapped_column(

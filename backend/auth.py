@@ -49,6 +49,12 @@ def normalize_username(username: str) -> str:
     return username.strip().lower()
 
 
+def get_effective_role(role: str) -> str:
+    if role == "Product Reviewer":
+        return "Moderator"
+    return role
+
+
 def get_client_ip(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host[:45]
@@ -352,7 +358,7 @@ def login(
             "id": admin.id,
             "username": admin.username,
             "full_name": admin.full_name,
-            "role": admin.role,
+            "role": get_effective_role(admin.role),
             "must_change_password": admin.must_change_password,
         },
     }
@@ -366,7 +372,7 @@ def get_me(
         "id": admin.id,
         "username": admin.username,
         "full_name": admin.full_name,
-        "role": admin.role,
+        "role": get_effective_role(admin.role),
         "must_change_password": admin.must_change_password,
     }
 
