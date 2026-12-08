@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from auth import router as auth_router
+from auth import get_login_session_factory, router as auth_router
 from database import Base, get_db
 from migrate_roles import MigrationError, migrate_roles
 from models import AdminSession, AdminUser
@@ -71,6 +71,9 @@ def test_legacy_role_is_effective_moderator_without_persisting_change(tmp_path):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_login_session_factory] = (
+        lambda: testing_session
+    )
     with TestClient(
         app,
         headers={"origin": "http://localhost:5173"},

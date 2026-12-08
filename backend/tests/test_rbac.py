@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from auth import router as auth_router
+from auth import get_login_session_factory, router as auth_router
 from database import Base, get_db
 from models import AdminUser
 from rbac import (
@@ -156,6 +156,9 @@ def test_login_rejects_unknown_role(tmp_path):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_login_session_factory] = (
+        lambda: testing_session
+    )
     with TestClient(
         app,
         headers={"origin": "http://localhost:5173"},
@@ -208,6 +211,9 @@ def test_existing_session_rejects_newly_unsupported_role(tmp_path):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_login_session_factory] = (
+        lambda: testing_session
+    )
     with TestClient(
         app,
         headers={"origin": "http://localhost:5173"},

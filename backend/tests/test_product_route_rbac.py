@@ -33,6 +33,7 @@ os.environ.setdefault("FRONTEND_ORIGINS", "http://localhost:5173")
 os.environ.setdefault("ALLOW_MISSING_ORIGIN_HEADERS", "false")
 
 import main
+from auth import get_login_session_factory
 from database import Base, get_db
 from models import AdminUser
 from rbac import (
@@ -146,6 +147,9 @@ def product_client(tmp_path, monkeypatch, request):
 
     previous_overrides = main.app.dependency_overrides.copy()
     main.app.dependency_overrides[get_db] = override_get_db
+    main.app.dependency_overrides[get_login_session_factory] = (
+        lambda: testing_session
+    )
 
     for name, value in {
         "ENVIRONMENT": "development",
@@ -159,6 +163,9 @@ def product_client(tmp_path, monkeypatch, request):
         "CLOUDINARY_CLOUD_NAME": "test-cloud",
         "CLOUDINARY_API_KEY": "test-key",
         "CLOUDINARY_API_SECRET": "test-secret",
+        "UPSTASH_REDIS_REST_URL": "",
+        "UPSTASH_REDIS_REST_TOKEN": "",
+        "RATE_LIMIT_HMAC_SECRET": "",
     }.items():
         monkeypatch.setenv(name, value)
 

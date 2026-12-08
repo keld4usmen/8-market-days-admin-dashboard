@@ -1,22 +1,31 @@
+import asyncio
 from datetime import timedelta
 from pathlib import Path
 import sys
 import os
+import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete
+from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_DIR))
 
-from auth import router as auth_router, utc_now
+import auth
+import rate_limiting
+from auth import (
+    get_login_session_factory,
+    router as auth_router,
+    utc_now,
+)
 from database import Base, get_db
-from models import AdminUser, LoginAttempt
+from models import AdminSession, AdminUser, LoginAttempt
 from security import hash_password
 from security import (
     get_environment,
@@ -26,13 +35,19 @@ from security import (
 )
 from auth import require_password_changed_csrf
 from fastapi import HTTPException
+from redis_test_helpers import AtomicFakeRedis
 
 os.environ.setdefault("ENVIRONMENT", "development")
 os.environ.setdefault("FRONTEND_ORIGINS", "http://localhost:5173")
 os.environ.setdefault("ALLOW_MISSING_ORIGIN_HEADERS", "false")
 
 
-def build_login_test_app(tmp_path):
+@pytest.fixture(autouse=True)
+def development_environment(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+
+
+def build_login_test_app(tmp_path, redis_client=None):
     test_engine = create_engine(
         f"sqlite:///{tmp_path / 'login-tests.db'}",
         connect_args={"check_same_thread": False},
@@ -60,6 +75,8 @@ def build_login_test_app(tmp_path):
 
     app = FastAPI()
     app.include_router(auth_router)
+    app.state.redis_client = redis_client
+    app.state.rate_limit_hmac_secret = b"test-only-hmac-secret-value-32bytes"
 
     def override_get_db():
         session = testing_session()
@@ -69,6 +86,9 @@ def build_login_test_app(tmp_path):
             session.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_login_session_factory] = (
+        lambda: testing_session
+    )
     return TestClient(
         app,
         headers={"origin": "http://localhost:5173"},
@@ -311,6 +331,368 @@ def test_ip_rate_limit_remains_after_successful_login(tmp_path):
     assert "Retry-After" in blocked.headers
 
 
+def test_successful_login_preserves_ip_failures_for_same_username(tmp_path):
+    client, testing_session = build_login_test_app(tmp_path)
+    db = testing_session()
+    try:
+        db.add_all(
+            [
+                LoginAttempt(
+                    username="administrator",
+                    ip_address="testclient",
+                    attempted_at=utc_now(),
+                )
+                for _ in range(4)
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    success = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "ValidPassword123"},
+    )
+    assert success.status_code == 200
+
+    db = testing_session()
+    try:
+        assert db.query(LoginAttempt).filter(
+            LoginAttempt.username == "administrator"
+        ).count() == 0
+        assert db.query(LoginAttempt).filter(
+            LoginAttempt.ip_address == "testclient"
+        ).count() == 4
+    finally:
+        db.close()
+
+    blocked = client.post(
+        "/api/auth/login",
+        json={"username": "another-user", "password": "invalid"},
+    )
+    assert blocked.status_code == 429
+    assert "Retry-After" in blocked.headers
+
+
+def test_redis_fifth_failure_and_subsequent_attempt_return_429(tmp_path):
+    client, _ = build_login_test_app(tmp_path, AtomicFakeRedis())
+
+    responses = [
+        client.post(
+            "/api/auth/login",
+            json={"username": "administrator", "password": "invalid"},
+        )
+        for _ in range(6)
+    ]
+
+    assert [response.status_code for response in responses] == [
+        401,
+        401,
+        401,
+        401,
+        429,
+        429,
+    ]
+    assert responses[4].headers["Retry-After"] == "900"
+    assert responses[5].headers["Retry-After"] == "900"
+
+
+def test_redis_username_normalization_shares_one_limit(tmp_path, monkeypatch):
+    client, _ = build_login_test_app(tmp_path, AtomicFakeRedis())
+    monkeypatch.setattr(
+        auth,
+        "get_client_ip",
+        lambda request: request.headers["x-test-ip"],
+    )
+
+    for attempt in range(4):
+        response = client.post(
+            "/api/auth/login",
+            headers={"x-test-ip": f"192.0.2.{attempt + 1}"},
+            json={
+                "username": " Administrator ",
+                "password": "invalid",
+            },
+        )
+        assert response.status_code == 401
+
+    blocked = client.post(
+        "/api/auth/login",
+        headers={"x-test-ip": "192.0.2.99"},
+        json={"username": "ADMINISTRATOR", "password": "invalid"},
+    )
+    assert blocked.status_code == 429
+
+
+def test_redis_ip_limit_spans_different_usernames(tmp_path):
+    client, _ = build_login_test_app(tmp_path, AtomicFakeRedis())
+    responses = [
+        client.post(
+            "/api/auth/login",
+            json={"username": f"missing-{attempt}", "password": "invalid"},
+        )
+        for attempt in range(5)
+    ]
+
+    assert [response.status_code for response in responses] == [
+        401,
+        401,
+        401,
+        401,
+        429,
+    ]
+
+
+def test_redis_success_clears_username_failures_but_preserves_ip_failures(
+    tmp_path,
+    monkeypatch,
+):
+    redis = AtomicFakeRedis()
+    client, _ = build_login_test_app(tmp_path, redis)
+    addresses = iter(
+        [f"192.0.2.{number}" for number in range(1, 9)]
+    )
+    monkeypatch.setattr(auth, "get_client_ip", lambda request: next(addresses))
+
+    for _ in range(2):
+        failed = client.post(
+            "/api/auth/login",
+            json={"username": "administrator", "password": "invalid"},
+        )
+        assert failed.status_code == 401
+
+    success = client.post(
+        "/api/auth/login",
+        json={
+            "username": "administrator",
+            "password": "ValidPassword123",
+        },
+    )
+    assert success.status_code == 200
+
+    for attempt in range(4):
+        failed = client.post(
+            "/api/auth/login",
+            json={"username": "administrator", "password": "invalid"},
+        )
+        assert failed.status_code == 401
+
+    fifth_user_failure = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "invalid"},
+    )
+    assert fifth_user_failure.status_code == 429
+
+
+def test_redis_success_preserves_prior_ip_failures(tmp_path):
+    redis = AtomicFakeRedis()
+    client, _ = build_login_test_app(tmp_path, redis)
+    for attempt in range(4):
+        response = client.post(
+            "/api/auth/login",
+            json={"username": f"other-{attempt}", "password": "invalid"},
+        )
+        assert response.status_code == 401
+
+    success = client.post(
+        "/api/auth/login",
+        json={
+            "username": "administrator",
+            "password": "ValidPassword123",
+        },
+    )
+    assert success.status_code == 200
+
+    blocked = client.post(
+        "/api/auth/login",
+        json={"username": "fifth-user", "password": "invalid"},
+    )
+    assert blocked.status_code == 429
+
+
+def test_redis_success_does_not_count_as_failed_attempt(tmp_path):
+    client, _ = build_login_test_app(tmp_path, AtomicFakeRedis())
+
+    success = client.post(
+        "/api/auth/login",
+        json={
+            "username": "administrator",
+            "password": "ValidPassword123",
+        },
+    )
+    assert success.status_code == 200
+
+    for _ in range(4):
+        failed = client.post(
+            "/api/auth/login",
+            json={"username": "administrator", "password": "invalid"},
+        )
+        assert failed.status_code == 401
+
+    fifth_failure = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "invalid"},
+    )
+    assert fifth_failure.status_code == 429
+
+
+def test_redis_reservations_are_shared_between_application_instances(tmp_path):
+    redis = AtomicFakeRedis()
+    first_path = tmp_path / "first"
+    second_path = tmp_path / "second"
+    first_path.mkdir()
+    second_path.mkdir()
+    first_client, _ = build_login_test_app(first_path, redis)
+    second_client, _ = build_login_test_app(second_path, redis)
+    clients = [first_client, second_client]
+
+    for attempt in range(4):
+        response = clients[attempt % 2].post(
+            "/api/auth/login",
+            json={"username": f"missing-{attempt}", "password": "invalid"},
+        )
+        assert response.status_code == 401
+
+    blocked = second_client.post(
+        "/api/auth/login",
+        json={"username": "fifth-user", "password": "invalid"},
+    )
+    assert blocked.status_code == 429
+
+
+def test_concurrent_redis_login_requests_cannot_bypass_limit(
+    tmp_path,
+    monkeypatch,
+):
+    redis = AtomicFakeRedis()
+    client, _ = build_login_test_app(tmp_path, redis)
+    app_instance = client.app
+    verify_barrier = threading.Barrier(5)
+
+    def wait_for_five_reservations(session_factory, username, password):
+        verify_barrier.wait(timeout=10)
+        return None
+
+    monkeypatch.setattr(
+        auth,
+        "_verify_redis_login_credentials",
+        wait_for_five_reservations,
+    )
+
+    async def send_requests():
+        transport = httpx.ASGITransport(app=app_instance)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"origin": "http://localhost:5173"},
+        ) as async_client:
+            return await asyncio.gather(
+                *[
+                    async_client.post(
+                        "/api/auth/login",
+                        json={
+                            "username": f"parallel-{attempt}",
+                            "password": "invalid",
+                        },
+                    )
+                    for attempt in range(20)
+                ]
+            )
+
+    responses = asyncio.run(send_requests())
+    assert sum(response.status_code == 401 for response in responses) == 4
+    assert any(response.status_code == 429 for response in responses)
+
+    ip_failure_sets = [
+        entries
+        for key, entries in redis.failures.items()
+        if ":ip-fail:" in key
+    ]
+    assert sum(len(entries) for entries in ip_failure_sets) == 5
+
+
+@pytest.mark.parametrize(
+    "failing_script",
+    [
+        rate_limiting._RESERVE_SCRIPT,
+        rate_limiting._RECORD_FAILURE_SCRIPT,
+        rate_limiting._FINALIZE_SUCCESS_SCRIPT,
+    ],
+)
+def test_redis_failures_return_503_without_issuing_sessions(
+    tmp_path,
+    failing_script,
+    caplog,
+):
+    redis = AtomicFakeRedis()
+    redis.fail_scripts.add(failing_script)
+    client, testing_session = build_login_test_app(tmp_path, redis)
+    is_success_path = failing_script == rate_limiting._FINALIZE_SUCCESS_SCRIPT
+
+    response = client.post(
+        "/api/auth/login",
+        json={
+            "username": "administrator",
+            "password": (
+                "ValidPassword123" if is_success_path else "invalid"
+            ),
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Login service temporarily unavailable."
+    assert "simulated private Redis failure" not in response.text
+    assert "simulated private Redis failure" not in caplog.text
+
+    db = testing_session()
+    try:
+        assert db.scalar(select(AdminSession.id)) is None
+    finally:
+        db.close()
+
+
+def test_local_development_without_redis_uses_sqlite_limiter(tmp_path):
+    client, testing_session = build_login_test_app(tmp_path)
+    response = client.post(
+        "/api/auth/login",
+        json={"username": "administrator", "password": "invalid"},
+    )
+
+    assert response.status_code == 401
+    db = testing_session()
+    try:
+        assert db.query(LoginAttempt).count() == 1
+    finally:
+        db.close()
+
+
+def test_production_without_redis_fails_closed_before_login(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.setenv("FRONTEND_ORIGINS", "https://admin.example.com")
+    monkeypatch.setenv("ALLOW_MISSING_ORIGIN_HEADERS", "false")
+    client, testing_session = build_login_test_app(tmp_path)
+
+    response = client.post(
+        "/api/auth/login",
+        headers={"origin": "https://admin.example.com"},
+        json={
+            "username": "administrator",
+            "password": "ValidPassword123",
+        },
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "Login service temporarily unavailable."
+    db = testing_session()
+    try:
+        assert db.scalar(select(AdminSession.id)) is None
+    finally:
+        db.close()
+
+
 def make_request(headers=None):
     raw_headers = [
         (name.lower().encode("ascii"), value.encode("ascii"))
@@ -452,7 +834,7 @@ def test_login_trusted_and_untrusted_origins(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("ALLOW_MISSING_ORIGIN_HEADERS", "false")
 
-    client, _ = build_login_test_app(tmp_path)
+    client, _ = build_login_test_app(tmp_path, AtomicFakeRedis())
 
     trusted = client.post(
         "/api/auth/login",
@@ -684,6 +1066,24 @@ def test_main_mutation_routes_reject_untrusted_origin(monkeypatch, path, body):
         "https://admin.example.com",
     )
     monkeypatch.setenv("ALLOW_MISSING_ORIGIN_HEADERS", "false")
+
+    import main
+
+    monkeypatch.setattr(
+        main,
+        "verify_production_database_revision",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        main,
+        "create_redis_client",
+        lambda environment: AtomicFakeRedis(),
+    )
+    monkeypatch.setattr(
+        main,
+        "get_rate_limit_hmac_secret",
+        lambda: b"test-only-hmac-secret-value-32bytes",
+    )
 
     from main import app as main_app
     from auth import require_password_changed_csrf

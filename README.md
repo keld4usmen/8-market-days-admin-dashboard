@@ -215,22 +215,54 @@ Missing Origin and Referer headers are rejected unless `ENVIRONMENT=development`
 
 ### Upstash Redis
 
-The backend initializes an asynchronous Upstash Redis client as a shared
-service foundation for planned API rate limiting. **Rate-limit policies are
-not active yet.**
+The backend uses the asynchronous Upstash Redis client for shared
+administrator-login rate limiting. Login attempts are limited to five per
+normalized username or client IP in a rolling 15-minute window. Local
+development without Redis credentials continues to use the SQLite limiter.
 
 Configure these backend environment variables:
 
 - `UPSTASH_REDIS_REST_URL`
 - `UPSTASH_REDIS_REST_TOKEN`
+- `RATE_LIMIT_HMAC_SECRET` (at least 32 bytes; use a high-entropy secret)
 
-In local development, both variables may be left unset; configuring only one
-is an error. Production requires both variables and will not start without
-them. The backend does not require a Redis network connection during startup.
+In local development, both Redis variables may be left unset; configuring
+only one is an error. When Redis is configured, the HMAC secret is also
+required. Production requires all three variables. Redis errors in production
+fail login closed with a generic service-unavailable response; the backend
+does not require a Redis network connection during startup.
 
-Keep both values in the backend's private environment configuration. Never
+All production workers must use the same HMAC secret. It derives opaque Redis
+identifiers for usernames and IP addresses; raw identifiers are not stored in
+Redis keys. Rotating this secret changes those identifiers and resets access
+to existing rate-limit keys, so coordinate rotations accordingly.
+
+Keep all three values in private backend environment configuration. Never
 expose them in frontend code, use `VITE_`-prefixed variables, or commit their
 values.
+
+## PostgreSQL schema migrations
+
+Production admin-security tables are managed with Alembic. The Render service
+must have `ENVIRONMENT=production` and `ADMIN_DATABASE_URL` configured in its
+private environment. Do not put database credentials in `alembic.ini` or
+command-line arguments.
+
+Run the migration as a one-off or pre-deploy command before starting the web
+service:
+
+```bash
+cd backend
+python -m alembic -c alembic.ini upgrade head
+```
+
+The application does not create or alter the production schema at startup.
+`init_db.py` is for local development only. Apply migrations to a fresh or
+verified PostgreSQL schema; do not use `create_all()` as a substitute for
+migrations or stamp an existing database without first verifying its schema.
+Back up the existing SQLite database before any separately approved data
+import. The SQLite-to-PostgreSQL data import is not part of this migration
+setup.
 
 ## API Endpoints
 

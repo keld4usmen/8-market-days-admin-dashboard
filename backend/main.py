@@ -15,6 +15,8 @@ from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from urllib3.exceptions import (
     ConnectTimeoutError,
@@ -26,7 +28,7 @@ from urllib3.util import Timeout
 from auth import router as auth_router
 from database import Base, engine
 import models
-from rate_limiting import create_redis_client
+from rate_limiting import create_redis_client, get_rate_limit_hmac_secret
 from auth import (
     require_password_changed,
     require_password_changed_csrf,
@@ -43,6 +45,7 @@ from security import (
 
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 IMAGE_READ_CHUNK_SIZE = 64 * 1024
+EXPECTED_ALEMBIC_REVISION = "0001_admin_security"
 MAX_IMAGE_PIXELS = 40_000_000
 logger = logging.getLogger(__name__)
 IMAGE_FORMATS_BY_CONTENT_TYPE = {
@@ -162,15 +165,53 @@ def initialize_security_database():
     Base.metadata.create_all(bind=engine)
 
 
+def verify_production_database_revision():
+    try:
+        with engine.connect() as connection:
+            if not inspect(connection).has_table("alembic_version"):
+                raise RuntimeError(
+                    "Production database is missing the Alembic revision table."
+                )
+
+            revisions = connection.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalars().all()
+    except SQLAlchemyError:
+        raise RuntimeError(
+            "Unable to verify the production database migration revision."
+        ) from None
+
+    if not revisions:
+        raise RuntimeError(
+            "Production database has no recorded Alembic revision."
+        )
+    if len(revisions) != 1:
+        raise RuntimeError(
+            "Production database has an unexpected number of Alembic revisions."
+        )
+    if revisions[0] != EXPECTED_ALEMBIC_REVISION:
+        raise RuntimeError(
+            "Production database Alembic revision is unsupported."
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    initialize_security_database()
-    # One shared client per process; None is permitted only for local development.
+    environment = get_environment()
     app.state.redis_client = None
-    redis_client = create_redis_client(get_environment())
-    app.state.redis_client = redis_client
+    app.state.rate_limit_hmac_secret = None
+    redis_client = None
 
     try:
+        if environment == "production":
+            verify_production_database_revision()
+        else:
+            initialize_security_database()
+
+        redis_client = create_redis_client(environment)
+        app.state.redis_client = redis_client
+        if redis_client is not None:
+            app.state.rate_limit_hmac_secret = get_rate_limit_hmac_secret()
         yield
     finally:
         try:
@@ -178,6 +219,7 @@ async def lifespan(app: FastAPI):
                 await redis_client.close()
         finally:
             app.state.redis_client = None
+            app.state.rate_limit_hmac_secret = None
 
 
 app = FastAPI(

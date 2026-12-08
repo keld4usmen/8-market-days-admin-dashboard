@@ -1,7 +1,9 @@
 
+import logging
+import math
 import os
 import secrets
-import math
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from fastapi import (
@@ -15,14 +17,25 @@ from fastapi import (
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from database import get_db
+from database import SessionLocal, get_db
 from models import AdminSession, AdminUser, LoginAttempt
 from rbac import normalize_role
+from rate_limiting import (
+    LOGIN_ATTEMPT_LIMIT,
+    LOGIN_ATTEMPT_WINDOW_SECONDS,
+    RedisRateLimitError,
+    finalize_login_success,
+    record_login_failure,
+    release_login_reservation,
+    reserve_login_attempt,
+)
 from security import (
     generate_secure_token,
     hash_password,
     hash_token,
+    get_environment,
     require_trusted_origin,
     verify_password,
 )
@@ -31,8 +44,9 @@ router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 
 SESSION_COOKIE = "admin_session"
 SESSION_DURATION_HOURS = 8
-LOGIN_ATTEMPT_LIMIT = 5
-LOGIN_ATTEMPT_WINDOW = timedelta(minutes=15)
+LOGIN_ATTEMPT_WINDOW = timedelta(seconds=LOGIN_ATTEMPT_WINDOW_SECONDS)
+LOGIN_RATE_LIMIT_UNAVAILABLE = "Login service temporarily unavailable."
+logger = logging.getLogger(__name__)
 
 
 class LoginRequest(BaseModel):
@@ -54,6 +68,10 @@ def utc_now():
 
 def normalize_username(username: str) -> str:
     return username.strip().lower()
+
+
+def get_login_session_factory():
+    return SessionLocal
 
 
 def get_client_ip(request: Request) -> str:
@@ -146,11 +164,164 @@ def clear_failed_logins(
     db: Session,
     username: str,
 ) -> None:
-    db.execute(
-        delete(LoginAttempt).where(
-            LoginAttempt.username == username
-        )
+    attempts = db.scalars(
+        select(LoginAttempt).where(LoginAttempt.username == username)
     )
+    for attempt in attempts:
+        # Retain each row for IP-based limits while clearing its username history.
+        attempt.username = f"__ip_only__{secrets.token_hex(16)}"
+
+
+def _create_login_session(db: Session, admin: AdminUser) -> tuple[str, dict]:
+    session_token = generate_secure_token()
+    csrf_token = generate_secure_token()
+    expires_at = utc_now() + timedelta(hours=SESSION_DURATION_HOURS)
+
+    new_session = AdminSession(
+        admin_id=admin.id,
+        token_hash=hash_token(session_token),
+        csrf_token_hash=hash_token(csrf_token),
+        expires_at=expires_at,
+    )
+
+    admin.last_login_at = utc_now()
+    db.add(new_session)
+    db.commit()
+
+    return session_token, {
+        "message": "Login successful.",
+        "csrf_token": csrf_token,
+        "admin": {
+            "id": admin.id,
+            "username": admin.username,
+            "full_name": admin.full_name,
+            "role": normalize_role(admin.role),
+            "must_change_password": admin.must_change_password,
+        },
+    }
+
+
+def _login_with_database_rate_limit(
+    session_factory: Callable[[], Session],
+    username: str,
+    password: str,
+    ip_address: str,
+) -> tuple[str, dict]:
+    db = session_factory()
+    try:
+        now = utc_now()
+        retry_after = get_retry_after(db, username, ip_address, now)
+        if retry_after is not None:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many login attempts. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        admin = db.scalar(
+            select(AdminUser).where(AdminUser.username == username)
+        )
+        password_valid = (
+            admin is not None
+            and admin.is_active
+            and normalize_role(admin.role) is not None
+            and verify_password(password, admin.password_hash)
+        )
+
+        if not password_valid:
+            retry_after = record_failed_login(
+                db,
+                username,
+                ip_address,
+                now,
+            )
+            if retry_after is not None:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many login attempts. Please try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid username or password.",
+            )
+
+        clear_failed_logins(db, username)
+        return _create_login_session(db, admin)
+    finally:
+        db.close()
+
+
+def _verify_redis_login_credentials(
+    session_factory: Callable[[], Session],
+    username: str,
+    password: str,
+) -> tuple[int, str] | None:
+    db = session_factory()
+    try:
+        admin = db.scalar(
+            select(AdminUser).where(AdminUser.username == username)
+        )
+        if (
+            admin is None
+            or not admin.is_active
+            or normalize_role(admin.role) is None
+            or not verify_password(password, admin.password_hash)
+        ):
+            return None
+        return admin.id, admin.password_hash
+    finally:
+        db.close()
+
+
+def _create_redis_login_session(
+    session_factory: Callable[[], Session],
+    admin_id: int,
+    verified_password_hash: str,
+) -> tuple[str, dict] | None:
+    db = session_factory()
+    try:
+        admin = db.get(AdminUser, admin_id)
+        if (
+            admin is None
+            or not admin.is_active
+            or normalize_role(admin.role) is None
+            or admin.password_hash != verified_password_hash
+        ):
+            return None
+        return _create_login_session(db, admin)
+    finally:
+        db.close()
+
+
+def _rate_limit_unavailable() -> HTTPException:
+    logger.error(
+        "Administrator login rate limiting is unavailable",
+        extra={"error_category": "rate_limit_unavailable"},
+    )
+    return HTTPException(
+        status_code=503,
+        detail=LOGIN_RATE_LIMIT_UNAVAILABLE,
+    )
+
+
+async def _release_login_attempt(
+    redis_client,
+    secret: bytes,
+    username: str,
+    ip_address: str,
+    request_id: str,
+) -> None:
+    try:
+        await release_login_reservation(
+            redis_client,
+            secret,
+            username,
+            ip_address,
+            request_id,
+        )
+    except RedisRateLimitError:
+        raise _rate_limit_unavailable() from None
 
 
 def get_current_admin(
@@ -270,81 +441,140 @@ def require_password_changed_csrf(
 
 
 @router.post("/login")
-def login(
+async def login(
     data: LoginRequest,
     response: Response,
     request: Request,
-    db: Session = Depends(get_db),
+    session_factory: Callable[[], Session] = Depends(
+        get_login_session_factory
+    ),
     trusted_origin=Depends(require_trusted_origin),
 ):
     username = normalize_username(data.username)
     ip_address = get_client_ip(request)
-    now = utc_now()
+    redis_client = getattr(request.app.state, "redis_client", None)
 
-    retry_after = get_retry_after(
-        db,
-        username,
-        ip_address,
-        now,
-    )
-    if retry_after is not None:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many login attempts. Please try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
-
-    admin = db.scalar(
-        select(AdminUser).where(
-            AdminUser.username == username
-        )
-    )
-
-    password_valid = (
-        admin is not None
-        and admin.is_active
-        and normalize_role(admin.role) is not None
-        and verify_password(data.password, admin.password_hash)
-    )
-
-    if not password_valid:
-        retry_after = record_failed_login(
-            db,
+    if redis_client is None:
+        try:
+            environment = get_environment()
+        except ValueError:
+            raise _rate_limit_unavailable() from None
+        if environment != "development":
+            raise _rate_limit_unavailable()
+        session_token, login_response = await run_in_threadpool(
+            _login_with_database_rate_limit,
+            session_factory,
             username,
+            data.password,
             ip_address,
-            now,
         )
+    else:
+        secret = getattr(
+            request.app.state,
+            "rate_limit_hmac_secret",
+            None,
+        )
+        if not isinstance(secret, bytes) or len(secret) < 32:
+            raise _rate_limit_unavailable()
+
+        request_id = secrets.token_urlsafe(24)
+        try:
+            retry_after = await reserve_login_attempt(
+                redis_client,
+                secret,
+                username,
+                ip_address,
+                request_id,
+            )
+        except RedisRateLimitError:
+            raise _rate_limit_unavailable() from None
+
         if retry_after is not None:
             raise HTTPException(
                 status_code=429,
                 detail="Too many login attempts. Please try again later.",
                 headers={"Retry-After": str(retry_after)},
             )
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid username or password.",
-        )
 
-    clear_failed_logins(db, username)
+        reservation_active = True
+        try:
+            verified_admin = await run_in_threadpool(
+                _verify_redis_login_credentials,
+                session_factory,
+                username,
+                data.password,
+            )
 
-    session_token = generate_secure_token()
-    csrf_token = generate_secure_token()
+            if verified_admin is None:
+                retry_after = await record_login_failure(
+                    redis_client,
+                    secret,
+                    username,
+                    ip_address,
+                    request_id,
+                )
+                reservation_active = False
+                if retry_after is not None:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="Too many login attempts. Please try again later.",
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid username or password.",
+                )
 
-    expires_at = utc_now() + timedelta(
-        hours=SESSION_DURATION_HOURS
-    )
-
-    new_session = AdminSession(
-        admin_id=admin.id,
-        token_hash=hash_token(session_token),
-        csrf_token_hash=hash_token(csrf_token),
-        expires_at=expires_at,
-    )
-
-    admin.last_login_at = utc_now()
-
-    db.add(new_session)
-    db.commit()
+            await finalize_login_success(
+                redis_client,
+                secret,
+                username,
+                ip_address,
+                request_id,
+            )
+            reservation_active = False
+            session_result = await run_in_threadpool(
+                _create_redis_login_session,
+                session_factory,
+                verified_admin[0],
+                verified_admin[1],
+            )
+            if session_result is None:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid username or password.",
+                )
+            session_token, login_response = session_result
+        except HTTPException:
+            if reservation_active:
+                await _release_login_attempt(
+                    redis_client,
+                    secret,
+                    username,
+                    ip_address,
+                    request_id,
+                )
+            raise
+        except RedisRateLimitError:
+            if reservation_active:
+                await _release_login_attempt(
+                    redis_client,
+                    secret,
+                    username,
+                    ip_address,
+                    request_id,
+                )
+            raise _rate_limit_unavailable() from None
+        except Exception:
+            if reservation_active:
+                await _release_login_attempt(
+                    redis_client,
+                    secret,
+                    username,
+                    ip_address,
+                    request_id,
+                )
+            raise
 
     cookie_secure = (
         os.getenv("COOKIE_SECURE", "false").lower() == "true"
@@ -360,17 +590,7 @@ def login(
         path="/",
     )
 
-    return {
-        "message": "Login successful.",
-        "csrf_token": csrf_token,
-        "admin": {
-            "id": admin.id,
-            "username": admin.username,
-            "full_name": admin.full_name,
-            "role": normalize_role(admin.role),
-            "must_change_password": admin.must_change_password,
-        },
-    }
+    return login_response
 
 
 @router.get("/me")
