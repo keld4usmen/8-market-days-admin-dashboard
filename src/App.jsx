@@ -3,6 +3,17 @@ import { useEffect, useRef, useState } from 'react'
 import { API_URL } from './api'
 import './App.css'
 
+const normalizeProductRowNumber = (value) => {
+  const rowNumber =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && /^\d+$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN
+
+  return Number.isSafeInteger(rowNumber) && rowNumber >= 2 ? rowNumber : null
+}
+
 function App() {
   const [activePage, setActivePage] = useState('Overview')
   const [apiStatus, setApiStatus] = useState('Checking...')
@@ -11,7 +22,7 @@ function App() {
   const [error, setError] = useState('')
   const [uploadingRow, setUploadingRow] = useState(null)
   const [uploadMessage, setUploadMessage] = useState('')
-  const [processingProduct, setProcessingProduct] = useState(null)
+  const [processingRowNumber, setProcessingRowNumber] = useState(null)
   const [adminNotes, setAdminNotes] = useState('')
   const [decisionMessage, setDecisionMessage] = useState('')
 // Authentication state
@@ -362,6 +373,12 @@ const handleLogout = async () => {
   }
 
   const handleProductDecision = async (product, decision) => {
+    const rowNumber = normalizeProductRowNumber(product.row_number)
+    if (rowNumber === null) {
+      setDecisionMessage('This product has no valid spreadsheet row number.')
+      return
+    }
+
     if (!product.product_id) {
       setDecisionMessage('This product has no valid product ID.')
       return
@@ -375,7 +392,7 @@ const handleLogout = async () => {
 
     if (!confirmed) return
 
-    setProcessingProduct(product.product_id)
+    setProcessingRowNumber(rowNumber)
     setDecisionMessage(`Processing ${action} decision...`)
 
     try {
@@ -413,7 +430,7 @@ const handleLogout = async () => {
         err.message || 'Product decision could not be completed.'
       )
     } finally {
-      setProcessingProduct(null)
+      setProcessingRowNumber(null)
     }
   }
 
@@ -908,8 +925,12 @@ const handleLogout = async () => {
                       const isPending = ['pending', 'pending_review'].includes(
                         status
                       )
+                      const rowNumber = normalizeProductRowNumber(
+                        product.row_number
+                      )
                       const isProcessing =
-                        processingProduct === product.product_id
+                        processingRowNumber !== null &&
+                        processingRowNumber === rowNumber
 
                       return (
                         <tr
@@ -1019,7 +1040,7 @@ const handleLogout = async () => {
                                 onClick={() =>
                                   handleProductDecision(product, 'approved')
                                 }
-                                disabled={isProcessing || processingProduct !== null}
+                                disabled={isProcessing || processingRowNumber !== null}
                                 style={{
                                   padding: '8px 10px',
                                   background: '#15803d',
@@ -1037,7 +1058,7 @@ const handleLogout = async () => {
                                 onClick={() =>
                                   handleProductDecision(product, 'rejected')
                                 }
-                                disabled={isProcessing || processingProduct !== null}
+                                disabled={isProcessing || processingRowNumber !== null}
                                 style={{
                                   padding: '8px 10px',
                                   background: '#b91c1c',
