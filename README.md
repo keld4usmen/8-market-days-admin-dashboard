@@ -183,13 +183,10 @@ VITE_API_URL=http://localhost:8000
 
 The local URL is an HTTP development fallback only. Do not use it for production.
 
-For production builds, set `VITE_API_URL` explicitly to the public HTTPS URL of the deployed FastAPI backend:
-
-```env
-VITE_API_URL=https://api.example.com
-```
-
-The production build will fail if `VITE_API_URL` is missing or does not use HTTPS. Do not commit `.env` or real backend URLs containing credentials.
+For the single-service production deployment, the frontend uses relative `/api`
+paths, so API requests use the same origin as the dashboard. `VITE_API_URL` is
+only a development override and is not required for the production build. Do
+not commit `.env` files or real backend URLs containing credentials.
 
 ### Backend origin validation
 
@@ -264,11 +261,34 @@ Back up the existing SQLite database before any separately approved data
 import. The SQLite-to-PostgreSQL data import is not part of this migration
 setup.
 
+## Single-service Render deployment
+
+The production architecture serves the Vite-built React dashboard and FastAPI
+API from one Render Web Service and one origin. Configure the service to use
+the Docker environment, set the Render Root Directory to the repository root
+(`.`), and use the existing root-level `Dockerfile`. The Dockerfile builds the
+frontend, installs `backend/requirements.txt`, copies the generated `dist`
+directory into the runtime image, and starts Uvicorn on Render's `PORT`.
+No separate Render build or start command is needed when using this Dockerfile.
+
+Set the Render health-check path to `/api/health`. FastAPI serves the dashboard
+at `/`, its built assets and frontend routes from `dist`, and retains the API
+and `/docs`, `/redoc`, and `/openapi.json` routes. Production frontend API
+requests use relative paths and therefore remain same-origin; do not set a
+production `VITE_API_URL` for this arrangement.
+
+Configure production environment variables and all credentials only in
+Render's private environment settings. Before starting the web service, apply
+the PostgreSQL Alembic migration using the configured `ADMIN_DATABASE_URL`.
+Administrator provisioning is a separate prerequisite: the schema migration
+does not create or import an administrator account. Complete that approved
+provisioning step before expecting admin login to work.
+
 ## API Endpoints
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| GET | `/` | API status |
+| GET | `/` | Admin dashboard |
 | GET | `/api/health` | Health check |
 | GET | `/api/products` | Retrieve marketplace products |
 | POST | `/api/products/update-status` | Approve or reject a product |

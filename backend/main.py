@@ -11,13 +11,15 @@ import cloudinary
 import cloudinary.uploader
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, UploadFile, File, Depends
+from fastapi import FastAPI, HTTPException, UploadFile, File, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Match
 from urllib3.exceptions import (
     ConnectTimeoutError,
     MaxRetryError,
@@ -47,6 +49,7 @@ MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024
 IMAGE_READ_CHUNK_SIZE = 64 * 1024
 EXPECTED_ALEMBIC_REVISION = "0001_admin_security"
 MAX_IMAGE_PIXELS = 40_000_000
+FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent / "dist"
 logger = logging.getLogger(__name__)
 IMAGE_FORMATS_BY_CONTENT_TYPE = {
     "image/jpeg": "JPEG",
@@ -252,10 +255,13 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {
-        "message": "8 Market Days Admin API is running",
-        "status": "online"
-    }
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if not FRONTEND_DIST_DIR.is_dir() or not index_file.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend assets are unavailable.",
+        )
+    return FileResponse(index_file)
 
 
 @app.get("/api/health")
@@ -620,3 +626,59 @@ def update_product_status(
             status_code=502,
             detail="The n8n workflow returned an invalid response."
         )
+
+
+@app.api_route(
+    "/{frontend_path:path}",
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    include_in_schema=False,
+)
+def serve_frontend_fallback(frontend_path: str, request: Request):
+    allowed_methods = set()
+    for route in app.routes:
+        match, _ = route.matches(request.scope)
+        if match == Match.PARTIAL:
+            allowed_methods.update(getattr(route, "methods", set()))
+    if allowed_methods:
+        raise HTTPException(
+            status_code=405,
+            detail="Method Not Allowed",
+            headers={"Allow": ", ".join(sorted(allowed_methods))},
+        )
+
+    if frontend_path == "api" or frontend_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if frontend_path in {"docs", "redoc", "openapi.json"} or frontend_path.startswith(
+        ("docs/", "redoc/", "openapi.json/")
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if request.method not in {"GET", "HEAD"}:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if not FRONTEND_DIST_DIR.is_dir() or not index_file.is_file():
+        raise HTTPException(
+            status_code=503,
+            detail="Frontend assets are unavailable.",
+        )
+
+    try:
+        frontend_root = FRONTEND_DIST_DIR.resolve()
+        requested_file = (FRONTEND_DIST_DIR / frontend_path).resolve()
+        requested_file.relative_to(frontend_root)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=404, detail="Not Found") from None
+
+    if requested_file.is_file():
+        return FileResponse(requested_file)
+
+    if (
+        frontend_path.startswith("assets/")
+        or Path(frontend_path).suffix
+        or "text/html" not in request.headers.get("accept", "").lower()
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    return FileResponse(index_file)
